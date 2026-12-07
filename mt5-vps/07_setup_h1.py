@@ -11,8 +11,8 @@ from datetime import datetime, timezone
 
 from google.cloud import firestore
 
-from config import PRICE_SYMBOL, SA_PATH
-from mt5_client import ensure_mt5
+from config import MASTER_TERMINAL_PATH, PRICE_SYMBOL, SA_PATH
+from mt5_client import ensure_mt5, set_default_path
 
 db = firestore.Client.from_service_account_json(SA_PATH)
 
@@ -62,6 +62,10 @@ def compute_rsi(closes, period=RSI_PERIOD):
 
 
 if __name__ == "__main__":
+    # Indispensable dès qu'un deuxième terminal MT5 tourne sur la machine
+    # (compte suppléant) — sans ça, initialize() peut se connecter au hasard
+    # au mauvais terminal (voir mt5_client.py et backfill_trade_charts.py).
+    set_default_path(MASTER_TERMINAL_PATH)
     m = ensure_mt5()
     if m is None:
         raise SystemExit("[ERREUR] Connexion MT5 indisponible.")
