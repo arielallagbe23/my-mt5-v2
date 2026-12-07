@@ -77,7 +77,7 @@ if __name__ == "__main__":
     client = Anthropic(api_key=ANTHROPIC_API_KEY)
     response = client.messages.create(
         model=MODEL,
-        max_tokens=1024,
+        max_tokens=2048,
         system=SYSTEM_PROMPT,
         messages=[
             {
@@ -89,6 +89,11 @@ if __name__ == "__main__":
 
     if response.stop_reason == "refusal":
         raise RuntimeError(f"Refus du modèle : {response.stop_details}")
+    if response.stop_reason == "max_tokens":
+        # Mieux vaut garder l'ancienne synthèse affichée (on n'écrit pas dans
+        # Firestore, voir plus bas) qu'en afficher une coupée en pleine phrase
+        # — déjà observé en prod le 2026-12-07 avec l'ancienne limite (1024).
+        raise RuntimeError("Réponse tronquée (max_tokens atteint) — synthèse NON écrite dans Firestore")
 
     text_blocks = [b.text for b in response.content if b.type == "text"]
     if not text_blocks:
