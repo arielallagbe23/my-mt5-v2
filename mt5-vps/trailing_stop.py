@@ -317,7 +317,12 @@ def _move_sl(m, ticket, symbol, tp, sl_price):
     """Renvoie "moved" / "dry_run" / "failed" — jamais un simple booléen, pour
     que l'appelant (_process_position) puisse distinguer une vraie réussite
     d'une simulation DRY_RUN ou d'un échec réel, et construire un message
-    qui reflète ce qui s'est VRAIMENT passé plutôt que de le supposer."""
+    qui reflète ce qui s'est VRAIMENT passé plutôt que de le supposer.
+
+    Ne passe PAS par rrp_guard.guard_rrp() : `tp` ne bouge jamais ici (il est
+    repassé tel quel), seul le SL est resserré pour sécuriser une position
+    DÉJÀ ouverte — "ne pas bloquer la sécurisation des positions existantes"
+    exempte explicitement ce cas du verrou RRP global."""
     if DRY_RUN:
         print(f"[TRAILING] (dry-run) ticket {ticket} : SL aurait été déplacé à {sl_price:.3f}")
         return "dry_run"

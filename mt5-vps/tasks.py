@@ -13,6 +13,7 @@ from google.cloud.firestore_v1.base_query import FieldFilter
 from config import DRY_RUN, MAGIC, PRICE_SYMBOL, VPS_ID
 from mt5_client import ensure_mt5
 from notify import notify
+from rrp_guard import guard_rrp, record_block
 from scenarios import evaluate_task
 
 # Spread (ask - bid) au-delà duquel on attend plutôt que d'agir — un spread
@@ -48,11 +49,15 @@ def _account_size(db, login):
     return entry.get("account_size")
 
 
-def _report_and_delete(db, ref, task_id, task, reason, now_ms):
+def _report_and_delete(db, ref, task_id, task, reason, now_ms, skip_notify=False):
     """Une tâche dont l'heure est passée mais dont la condition n'a pas été
     remplie n'a plus d'utilité à rester dans "tasks" — plutôt que de
     l'accumuler pour que l'utilisateur la supprime lui-même, on écrit un
-    petit rapport (execution_reports) et on supprime la tâche."""
+    petit rapport (execution_reports) et on supprime la tâche.
+
+    skip_notify=True quand l'appelant a déjà envoyé SA propre notification
+    pour cette même tentative (ex: record_block() du verrou RRP) — pour ne
+    jamais en envoyer deux pour un seul événement."""
     db.collection("execution_reports").add({
         "userId": task.get("userId"),
         "taskId": task_id,
@@ -63,10 +68,11 @@ def _report_and_delete(db, ref, task_id, task, reason, now_ms):
         "archived": False,
         "createdAt": now_ms,
     })
-    notify(
-        "mymt5 — position non ouverte",
-        f"{task.get('scenario')} {task.get('timeframe')} : condition non remplie ({reason})",
-    )
+    if not skip_notify:
+        notify(
+            "mymt5 — position non ouverte",
+            f"{task.get('scenario')} {task.get('timeframe')} : condition non remplie ({reason})",
+        )
     ref.delete()
 
 
@@ -186,6 +192,23 @@ def _execute_task(db, ref, task_id, task, target_dt):
     result = evaluate_task(task, candle, account_size)
     now_ms = int(time.time() * 1000)
 
+    # --- Verrou RRP global (rrp_guard.py) : check de CONSTRUCTION. Buy/Sell
+    # 1-4 l'ont déjà appliqué dans evaluate_task() ; ici on trace la
+    # tentative + notifie (une seule fois par tâche, voir record_block) dès
+    # qu'on la détecte, avant même de savoir si on est en DRY_RUN ou en réel.
+    if result.get("rrpBlocked"):
+        record_block(
+            db,
+            symbol=symbol,
+            timeframe=timeframe,
+            rrp=result.get("rrp"),
+            entry=result.get("entry"),
+            sl=result.get("sl"),
+            tp=result.get("tp"),
+            mode="tache_programmee",
+            attempt_key=task_id,
+        )
+
     # --- 2b. Condition remplie : on attend un spread correct avant d'agir,
     # en DRY_RUN comme en réel (pour que la simulation reflète fidèlement ce
     # qui se passerait réellement) — un spread anormalement large (typiquement
@@ -224,13 +247,13 @@ def _execute_task(db, ref, task_id, task, target_dt):
             ref.update({"status": "dry_run_done", "result": result, "updatedAt": now_ms})
             print(f"[TASK] {task_id} (dry-run) : {result}")
         else:
-            _report_and_delete(db, ref, task_id, task, result["reason"], now_ms)
+            _report_and_delete(db, ref, task_id, task, result["reason"], now_ms, skip_notify=result.get("rrpBlocked", False))
             print(f"[TASK] {task_id} (dry-run) : non exécutée, rapport écrit ({result['reason']})")
         return
 
     # --- 3b. Mode réel : condition non remplie -> rien à envoyer à MT5, rapport + suppression ---
     if not result["matched"]:
-        _report_and_delete(db, ref, task_id, task, result["reason"], now_ms)
+        _report_and_delete(db, ref, task_id, task, result["reason"], now_ms, skip_notify=result.get("rrpBlocked", False))
         print(f"[TASK] {task_id} : non exécutée, rapport écrit ({result['reason']})")
         return
 
@@ -257,6 +280,26 @@ def _execute_task(db, ref, task_id, task, target_dt):
         "type_time": m.ORDER_TIME_GTC,  # l'ordre reste actif jusqu'à annulation explicite
         "type_filling": m.ORDER_FILLING_RETURN,  # mode de remplissage requis pour un ordre en attente
     }
+
+    # --- Verrou RRP global : seconde vérification, JUSTE AVANT l'envoi réel
+    # (défense en profondeur — ne devrait normalement jamais se déclencher
+    # puisque le check de construction, ci-dessus, a déjà filtré ce cas).
+    preexec_block = guard_rrp(result["entry"], result["sl"], result["tp"])
+    if preexec_block:
+        record_block(
+            db,
+            symbol=symbol,
+            timeframe=timeframe,
+            rrp=preexec_block.get("rrp"),
+            entry=result["entry"],
+            sl=result["sl"],
+            tp=result["tp"],
+            mode="tache_programmee",
+            attempt_key=f"{task_id}-preexec",
+        )
+        _report_and_delete(db, ref, task_id, task, preexec_block["reason"], now_ms, skip_notify=True)
+        print(f"[TASK] {task_id} : bloqué par le verrou RRP juste avant l'envoi (défense en profondeur)")
+        return
 
     # Marqué "done" AVANT l'envoi réel — voir la note dans la docstring.
     ref.update({"status": "done", "result": result, "updatedAt": now_ms})

@@ -5,10 +5,10 @@ a déjà vérifié cette position avant d'appeler cette fonction — elle ne fai
 que construire l'ordre.
 """
 
+from rrp_guard import guard_rrp
 from scenario_shared import (
     apply_manual_entry,
     apply_manual_override,
-    check_max_rrp,
     compute_lot_size,
     fibo_price,
     resolve_risk_amount,
@@ -37,7 +37,7 @@ def evaluate_sell_1(task, candle, account_size):
             "reason": f"Ordre incohérent (SL {sl} / Entrée {entry_price} / TP {tp})",
         }
 
-    rrp_rejection = check_max_rrp(entry_price, sl, tp)
+    rrp_rejection = guard_rrp(entry_price, sl, tp)
     if rrp_rejection:
         return rrp_rejection
 

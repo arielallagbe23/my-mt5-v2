@@ -22,6 +22,7 @@ compte principal uniquement).
 import time
 
 from notify import notify
+from rrp_guard import guard_rrp, record_block
 from scenario_shared import compute_lot_size
 
 MAX_RISK_PERCENT = 2  # même garde-fou que partout ailleurs (config.py, tasks.py, on_demand.py)
@@ -59,6 +60,27 @@ def handle_account_order_request(db, doc, m, vps_id, account_size, magic, dry_ru
     entry = market_price if order_kind == "market" else data.get("entry")
 
     result = {"vpsId": vps_id, "side": side, "orderKind": order_kind, "entry": entry, "sl": sl, "tp": tp, "success": False}
+
+    # Verrou RRP global (rrp_guard.py) : check de CONSTRUCTION. Couvre aussi
+    # le cas "pas de TP du tout" (RRP incalculable -> bloqué par sécurité) —
+    # avant ce verrou, un ordre manuel sans TP était accepté.
+    rrp_rejection = guard_rrp(entry, sl, tp)
+    if rrp_rejection:
+        result["error"] = rrp_rejection["reason"]
+        ref.update({"status": "done"})
+        _publish_result(db, vps_id, result)
+        record_block(
+            db,
+            symbol=symbol,
+            timeframe=None,
+            rrp=rrp_rejection.get("rrp"),
+            entry=entry,
+            sl=sl,
+            tp=tp,
+            mode=f"ordre_manuel ({vps_id})",
+            attempt_key=doc.reference.path,
+        )
+        return
 
     # Garde-fou : jamais plus de MAX_RISK_PERCENT, même si la validation côté
     # API a été contournée (même principe que set_order_request).
@@ -113,6 +135,27 @@ def handle_account_order_request(db, doc, m, vps_id, account_size, magic, dry_ru
         ref.update({"status": "done"})
         _publish_result(db, vps_id, result)
         print(f"[ACCOUNT_ORDER] ({vps_id}, dry-run) {side} {order_kind} @ {entry} SL {sl} lot {lot}")
+        return
+
+    # Verrou RRP global : seconde vérification, juste avant l'envoi réel
+    # (défense en profondeur).
+    preexec_block = guard_rrp(entry, sl, tp)
+    if preexec_block:
+        result["error"] = preexec_block["reason"]
+        ref.update({"status": "done"})
+        _publish_result(db, vps_id, result)
+        record_block(
+            db,
+            symbol=symbol,
+            timeframe=None,
+            rrp=preexec_block.get("rrp"),
+            entry=entry,
+            sl=sl,
+            tp=tp,
+            mode=f"ordre_manuel ({vps_id})",
+            attempt_key=f"{doc.reference.path}-preexec",
+        )
+        print(f"[ACCOUNT_ORDER] ({vps_id}) bloqué par le verrou RRP juste avant l'envoi (défense en profondeur)")
         return
 
     # Marqué "done" AVANT l'envoi réel — même principe que set_order_request :

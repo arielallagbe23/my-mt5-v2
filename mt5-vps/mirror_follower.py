@@ -32,7 +32,12 @@ distinction ni double mirroring.
 
 Aucune décision de trading ici : ce compte ne fait qu'imiter le compte
 principal (ouverture, ajustement SL/TP, clôture), jamais évaluer de
-scénario lui-même — le compte principal reste le seul "cerveau".
+scénario lui-même — le compte principal reste le seul "cerveau". C'est
+pourquoi ce fichier n'appelle PAS rrp_guard.guard_rrp() : il recopie tel
+quel le SL/TP déjà validé par le principal (voir _open_mirror/
+_open_pending_mirror/_update_mirror_sltp) plutôt que de prendre sa propre
+décision d'entrée — le verrou a déjà fait son travail une fois, côté
+principal.
 
 À lancer comme un process à part entière (`python mirror_follower.py`),
 connecté à un DEUXIÈME terminal MT5 (jamais le même que le compte

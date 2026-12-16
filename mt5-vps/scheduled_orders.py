@@ -17,6 +17,7 @@ from google.cloud.firestore_v1.base_query import FieldFilter
 from config import DRY_RUN, MAGIC, PRICE_SYMBOL
 from mt5_client import ensure_mt5
 from notify import notify
+from rrp_guard import guard_rrp, record_block
 from scenario_shared import compute_lot_size, resolve_risk_amount
 from tasks import MAX_SPREAD, SPREAD_WAIT_TIMEOUT_SECONDS, _account_size
 
@@ -26,10 +27,11 @@ from tasks import MAX_SPREAD, SPREAD_WAIT_TIMEOUT_SECONDS, _account_size
 _spread_wait_started = {}
 
 
-def _report_and_delete(db, ref, order_id, order, reason):
+def _report_and_delete(db, ref, order_id, order, reason, skip_notify=False):
     """Même principe que _report_and_delete dans tasks.py : un ordre
     programmé qu'on abandonne n'a plus d'utilité à traîner — un petit
-    rapport, puis suppression."""
+    rapport, puis suppression. skip_notify=True quand l'appelant a déjà
+    envoyé sa propre notification pour cette tentative (verrou RRP)."""
     db.collection("execution_reports").add({
         "userId": order.get("userId"),
         "taskId": order_id,
@@ -40,7 +42,8 @@ def _report_and_delete(db, ref, order_id, order, reason):
         "archived": False,
         "createdAt": int(time.time() * 1000),
     })
-    notify("mymt5 — ordre programmé non exécuté", f"{order.get('side')} {order.get('orderKind')} : {reason}")
+    if not skip_notify:
+        notify("mymt5 — ordre programmé non exécuté", f"{order.get('side')} {order.get('orderKind')} : {reason}")
     ref.delete()
 
 
@@ -92,6 +95,26 @@ def _execute_scheduled_order(db, ref, order_id, order):
     entry = market_price if order_kind == "market" else order.get("entry")
     sl = order.get("sl")
     tp = order.get("tp")
+
+    # Verrou RRP global (rrp_guard.py) : check de CONSTRUCTION, dès que
+    # l'entrée/SL/TP sont connus — pas la peine d'attendre un spread correct
+    # pour un ordre qu'on va de toute façon abandonner.
+    rrp_rejection = guard_rrp(entry, sl, tp)
+    if rrp_rejection:
+        record_block(
+            db,
+            symbol=symbol,
+            timeframe=None,
+            rrp=rrp_rejection.get("rrp"),
+            entry=entry,
+            sl=sl,
+            tp=tp,
+            mode="ordre_differe",
+            attempt_key=order_id,
+        )
+        _report_and_delete(db, ref, order_id, order, rrp_rejection["reason"], skip_notify=True)
+        print(f"[SCHEDULED] {order_id} : bloqué par le verrou RRP (RRP={rrp_rejection.get('rrp')})")
+        return
 
     # Même garde-fou spread que tasks.py (rollover ~23h, conditions
     # instables), avec le même abandon après SPREAD_WAIT_TIMEOUT_SECONDS.
@@ -153,6 +176,26 @@ def _execute_scheduled_order(db, ref, order_id, order):
         )
         ref.update({"status": "dry_run_done", "result": {"lot": lot, "entry": entry}, "updatedAt": now_ms})
         print(f"[SCHEDULED] {order_id} (dry-run) : {side} {order_kind} @ {entry} lot {lot}")
+        return
+
+    # Verrou RRP global : seconde vérification, juste avant l'envoi réel
+    # (défense en profondeur — le check de construction plus haut a déjà
+    # filtré ce cas en temps normal).
+    preexec_block = guard_rrp(entry, sl, tp)
+    if preexec_block:
+        record_block(
+            db,
+            symbol=symbol,
+            timeframe=None,
+            rrp=preexec_block.get("rrp"),
+            entry=entry,
+            sl=sl,
+            tp=tp,
+            mode="ordre_differe",
+            attempt_key=f"{order_id}-preexec",
+        )
+        _report_and_delete(db, ref, order_id, order, preexec_block["reason"], skip_notify=True)
+        print(f"[SCHEDULED] {order_id} : bloqué par le verrou RRP juste avant l'envoi (défense en profondeur)")
         return
 
     # Marqué "done" AVANT l'envoi réel — même principe que _execute_task

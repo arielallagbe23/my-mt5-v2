@@ -22,6 +22,7 @@ from config import DRY_RUN, MAGIC, MAX_RISK_PERCENT, PRICE_SYMBOL, VPS_ID
 from mt5_client import ensure_mt5
 from notify import notify
 from mirror_publish import _order_snapshot
+from rrp_guard import guard_rrp, record_block
 from scenario_shared import compute_lot_size, invert_lot_size
 from tasks import _account_size
 from trades import handle_trades_sync_request
@@ -238,6 +239,27 @@ def _handle_set_order_request(db, doc):
 
     result = {"side": side, "orderKind": order_kind, "entry": entry, "sl": sl, "tp": tp, "success": False}
 
+    # Verrou RRP global (rrp_guard.py) : check de CONSTRUCTION. Couvre aussi
+    # le cas "pas de TP du tout" (RRP incalculable -> bloqué par sécurité) —
+    # avant ce verrou, un ordre manuel sans TP était accepté.
+    rrp_rejection = guard_rrp(entry, sl, tp)
+    if rrp_rejection:
+        result["error"] = rrp_rejection["reason"]
+        ref.update({"status": "done"})
+        _publish_order_result(db, result)
+        record_block(
+            db,
+            symbol=symbol,
+            timeframe=None,
+            rrp=rrp_rejection.get("rrp"),
+            entry=entry,
+            sl=sl,
+            tp=tp,
+            mode="ordre_manuel",
+            attempt_key=doc.reference.path,
+        )
+        return
+
     # Garde-fou : jamais plus de MAX_RISK_PERCENT, même si la validation côté
     # API a été contournée (même principe que tasks.py/scenarios.py).
     if not isinstance(risk_percent, (int, float)) or risk_percent <= 0 or risk_percent > MAX_RISK_PERCENT:
@@ -294,6 +316,27 @@ def _handle_set_order_request(db, doc):
         ref.update({"status": "done"})
         _publish_order_result(db, result)
         print(f"[SET_ORDER] (dry-run) {side} {order_kind} @ {entry} SL {sl} lot {lot}")
+        return
+
+    # Verrou RRP global : seconde vérification, juste avant l'envoi réel
+    # (défense en profondeur).
+    preexec_block = guard_rrp(entry, sl, tp)
+    if preexec_block:
+        result["error"] = preexec_block["reason"]
+        ref.update({"status": "done"})
+        _publish_order_result(db, result)
+        record_block(
+            db,
+            symbol=symbol,
+            timeframe=None,
+            rrp=preexec_block.get("rrp"),
+            entry=entry,
+            sl=sl,
+            tp=tp,
+            mode="ordre_manuel",
+            attempt_key=f"{doc.reference.path}-preexec",
+        )
+        print("[SET_ORDER] bloqué par le verrou RRP juste avant l'envoi (défense en profondeur)")
         return
 
     # Marqué "done" AVANT l'envoi réel : si le process plantait entre
@@ -445,6 +488,27 @@ def _handle_adjust_order_request(db, doc):
         return
     order = orders[0]
 
+    # Verrou RRP global (rrp_guard.py) : check de CONSTRUCTION. Un ordre en
+    # attente ("Modifications des ordres en attente") est une nouvelle
+    # décision d'entrée au même titre qu'un ordre neuf — pas d'exemption.
+    rrp_rejection = guard_rrp(new_entry, new_sl, new_tp)
+    if rrp_rejection:
+        result["error"] = rrp_rejection["reason"]
+        ref.update({"status": "done"})
+        _publish_adjust_order_result(db, result)
+        record_block(
+            db,
+            symbol=order.symbol,
+            timeframe=None,
+            rrp=rrp_rejection.get("rrp"),
+            entry=new_entry,
+            sl=new_sl,
+            tp=new_tp,
+            mode="ajustement_ordre_differe",
+            attempt_key=doc.reference.path,
+        )
+        return
+
     tick = m.symbol_info_tick(order.symbol)
     if tick is None:
         result["error"] = "Prix indisponible"
@@ -471,6 +535,28 @@ def _handle_adjust_order_request(db, doc):
         ref.update({"status": "done"})
         _publish_adjust_order_result(db, result)
         print(f"[ADJUST_ORDER] (dry-run) ticket {ticket} -> entrée {new_entry} lot {lot}")
+        return
+
+    # Verrou RRP global : seconde vérification, juste avant l'envoi réel —
+    # AVANT d'annuler l'ancien ordre, pour ne jamais se retrouver sans ordre
+    # du tout si ce check bloquait (défense en profondeur).
+    preexec_block = guard_rrp(new_entry, new_sl, new_tp)
+    if preexec_block:
+        result["error"] = preexec_block["reason"]
+        ref.update({"status": "done"})
+        _publish_adjust_order_result(db, result)
+        record_block(
+            db,
+            symbol=order.symbol,
+            timeframe=None,
+            rrp=preexec_block.get("rrp"),
+            entry=new_entry,
+            sl=new_sl,
+            tp=new_tp,
+            mode="ajustement_ordre_differe",
+            attempt_key=f"{doc.reference.path}-preexec",
+        )
+        print("[ADJUST_ORDER] bloqué par le verrou RRP juste avant l'envoi (défense en profondeur)")
         return
 
     # Marqué "done" AVANT l'envoi réel — même principe que les autres
