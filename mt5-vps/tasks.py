@@ -2,6 +2,12 @@
 tasks.py — Scan et exécution des tâches de trading dues (le cœur de
 l'automatisation). C'est la seule partie du VPS qui agit de son propre chef,
 sans qu'on le lui demande — tout le reste (on_demand.py) ne fait que répondre.
+
+Publie aussi un signal (task_signals/{taskId}, voir _publish_task_signal) dès
+qu'une condition de tâche est remplie — pour le multi-actifs, où un compte
+suppléant peut vouloir trader un symbole que MASTER lui-même ne trade jamais
+(donc rien à mirroiter côté mirror_publish.py/mirror_follower.py, qui ne
+copient qu'une position déjà ouverte sur MASTER).
 """
 
 import time
@@ -49,6 +55,56 @@ def _account_size(db, login):
     return entry.get("account_size")
 
 
+def _publish_task_signal(db, task_id, symbol, result):
+    """Publie un signal de déclenchement de tâche (symbole + entrée/SL/TP),
+    indépendamment de ce que MASTER fait ensuite sur son propre compte
+    (DRY_RUN, échec d'ordre, marché fermé...) — mécanisme de diffusion
+    DIRECTE aux comptes qui suivent cette paire, à ne pas confondre avec le
+    miroir USDJPY (mirror_publish.py) qui copie une position DÉJÀ OUVERTE
+    sur MASTER : ici, MASTER peut très bien ne jamais trader lui-même ce
+    symbole.
+
+    Le lot n'est PAS inclus : chaque compte le recalculera avec SA propre
+    stratégie de risque le moment venu (même principe que
+    compute_follower_lot_by_strategy côté miroir). set() sur l'ID de la
+    tâche est idempotent — republier le même contenu si ce tour est
+    retenté (ex: attente de spread) n'a aucun effet de bord.
+
+    Côté consommateur (mirror_follower.py, _execute_task_signal) : lit
+    task_signals, vérifie account_settings/{vpsId}.symbols.{symbol}.enabled
+    avant d'exécuter quoi que ce soit — même garde-fou appliqué ici même à
+    MASTER, voir _symbol_enabled plus bas."""
+    db.collection("task_signals").document(task_id).set({
+        "taskId": task_id,
+        "symbol": symbol,
+        "orderType": result["orderType"],
+        "entry": result["entry"],
+        "sl": result["sl"],
+        "tp": result["tp"],
+        "ts": int(time.time() * 1000),
+    })
+
+
+def _symbol_enabled(db, vps_id, symbol):
+    """Un symbole autre que PRICE_SYMBOL (USDJPY, toujours activé — legacy,
+    pas de case à cocher) n'est tradé sur CE compte que si
+    account_settings/{vps_id}.symbols.{symbol}.enabled est explicitement à
+    true (opt-in, voir Mes comptes) — MASTER n'est pas un cas à part :
+    appliqué ici même à VPS_ID, pour que MASTER n'ouvre pas de position sur
+    un symbole qu'il n'a pas lui-même activé, même s'il reste celui qui
+    évalue la condition et publie le signal pour les comptes qui, eux,
+    l'ont activé. Équivalent Python de resolveSymbolSettings
+    (server/src/routes/account.js), dupliqué côté suppléant dans
+    mirror_follower.py (_resolve_symbol_settings) — processus séparés, pas
+    de module Firestore partagé."""
+    if symbol == PRICE_SYMBOL:
+        return True
+    doc = db.collection("account_settings").document(vps_id).get()
+    if not doc.exists:
+        return False
+    return bool((doc.to_dict().get("symbols") or {}).get(symbol, {}).get("enabled", False))
+
+
 def _report_and_delete(db, ref, task_id, task, reason, now_ms, skip_notify=False):
     """Une tâche dont l'heure est passée mais dont la condition n'a pas été
     remplie n'a plus d'utilité à rester dans "tasks" — plutôt que de
@@ -61,6 +117,7 @@ def _report_and_delete(db, ref, task_id, task, reason, now_ms, skip_notify=False
     db.collection("execution_reports").add({
         "userId": task.get("userId"),
         "taskId": task_id,
+        "symbol": task.get("symbol") or PRICE_SYMBOL,
         "scenario": task.get("scenario"),
         "timeframe": task.get("timeframe"),
         "executionTime": task.get("executionTime"),
@@ -130,7 +187,9 @@ def _execute_task(db, ref, task_id, task, target_dt):
         print(f"[TASK] {task_id} : MT5 indisponible, réessai au prochain tour")
         return
 
-    symbol = PRICE_SYMBOL
+    # Symbole propre à CETTE tâche (EURJPY/GBPJPY en plus de USDJPY) ; repli
+    # sur PRICE_SYMBOL pour les tâches créées avant l'ajout de ce champ.
+    symbol = task.get("symbol") or PRICE_SYMBOL
     timeframe = task.get("timeframe", "H1")
     tf_map = {"M15": m.TIMEFRAME_M15, "H1": m.TIMEFRAME_H1, "H4": m.TIMEFRAME_H4}
     tf = tf_map.get(timeframe, m.TIMEFRAME_H1)
@@ -180,11 +239,24 @@ def _execute_task(db, ref, task_id, task, target_dt):
         print(f"[TASK] {task_id} : bougie d'ouverture pas encore démarrée, réessai au prochain tour")
         return
 
+    # lot_rate : taux JPY->USD utilisé par compute_lot_size (voir son
+    # docstring) pour convertir la perte en devise du compte — PAS le close
+    # de la paire tradée, sauf si c'est justement USDJPY (même chose par
+    # construction). Pour EURJPY/GBPJPY, diviser par leur propre taux
+    # donnerait une perte en EUR/GBP, pas en USD : il faut toujours le taux
+    # USDJPY pour cette conversion, peu importe l'actif réellement tradé.
+    if symbol == PRICE_SYMBOL:
+        lot_rate = float(closing_bar["close"])
+    else:
+        lot_rate_tick = m.symbol_info_tick(PRICE_SYMBOL)
+        lot_rate = float(lot_rate_tick.bid) if lot_rate_tick is not None else None
+
     candle = {
         "open": float(opening_bar["open"]),
         "close": float(closing_bar["close"]),
         "low": float(closing_bar["low"]),
         "high": float(closing_bar["high"]),
+        "lot_rate": lot_rate,
     }
 
     # --- 2. Évaluation : est-ce que la condition du scénario est remplie ? ---
@@ -234,6 +306,26 @@ def _execute_task(db, ref, task_id, task, target_dt):
             print(f"[TASK] {task_id} : abandon, {reason}")
             return
         _spread_wait_started.pop(task_id, None)
+        _publish_task_signal(db, task_id, symbol, result)
+
+        # Garde-fou multi-actifs : MASTER n'ouvre PAS de position sur son
+        # propre compte si lui-même n'a pas activé ce symbole (voir
+        # _symbol_enabled) — le signal ci-dessus a déjà été publié pour les
+        # comptes qui, eux, l'ont activé, donc rien n'est perdu. USDJPY
+        # n'est jamais concerné (toujours activé, comportement inchangé).
+        if not _symbol_enabled(db, VPS_ID, symbol):
+            notify(
+                "mymt5 — signal diffusé",
+                f"{symbol} {result['orderType']} @ {result['entry']} : MASTER n'a pas activé cette paire, "
+                "aucune position ouverte sur ce compte (signal transmis aux comptes concernés)",
+            )
+            ref.update({
+                "status": "dry_run_done" if DRY_RUN else "done",
+                "result": result,
+                "updatedAt": now_ms,
+            })
+            print(f"[TASK] {task_id} : signal publié pour {symbol}, MASTER n'a pas activé cette paire")
+            return
 
     # --- 3a. Mode simulation (DRY_RUN, activé par défaut) : on notifie ce qui
     # AURAIT été fait, mais order_send n'est jamais appelé. ---
@@ -284,7 +376,7 @@ def _execute_task(db, ref, task_id, task, target_dt):
     # --- Verrou RRP global : seconde vérification, JUSTE AVANT l'envoi réel
     # (défense en profondeur — ne devrait normalement jamais se déclencher
     # puisque le check de construction, ci-dessus, a déjà filtré ce cas).
-    preexec_block = guard_rrp(result["entry"], result["sl"], result["tp"])
+    preexec_block = guard_rrp(result["entry"], result["sl"], result["tp"], symbol=symbol)
     if preexec_block:
         record_block(
             db,

@@ -5,6 +5,7 @@ en dessous (ou à) la borne basse de la golden zone. Le routeur
 fonction — elle ne fait que construire l'ordre.
 """
 
+from config import PRICE_SYMBOL
 from rrp_guard import guard_rrp
 from scenario_shared import (
     apply_manual_entry,
@@ -39,12 +40,12 @@ def evaluate_buy_1(task, candle, account_size):
             "reason": f"Ordre incohérent (SL {sl} / Entrée {entry_price} / TP {tp})",
         }
 
-    rrp_rejection = guard_rrp(entry_price, sl, tp)
+    rrp_rejection = guard_rrp(entry_price, sl, tp, symbol=task.get("symbol") or PRICE_SYMBOL)
     if rrp_rejection:
         return rrp_rejection
 
     risk_amount = resolve_risk_amount(task, account_size)
-    lot = compute_lot_size(risk_amount, entry_price, sl, candle["close"])
+    lot = compute_lot_size(risk_amount, entry_price, sl, candle["lot_rate"])
 
     return {
         "matched": True,

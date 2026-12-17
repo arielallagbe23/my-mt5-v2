@@ -4,13 +4,21 @@ de position, interpolation Fibonacci). Aucune fonction ici ne touche à MT5 ou
 Firestore, ce qui les rend faciles à tester isolément.
 """
 
-from config import CONTRACT_SIZE, FEE_BUFFER
+from config import CONTRACT_SIZE, FEE_BUFFER, PRICE_SYMBOL
 from rrp_guard import guard_rrp
 
 
 def compute_lot_size(risk_amount, entry_price, sl_price, current_price):
     """Calcule la taille de position (en lots) pour risquer exactement `risk_amount`
     (dans la devise du compte) si le prix va de `entry_price` jusqu'à `sl_price`.
+
+    `current_price` doit être un taux de conversion JPY -> devise du compte
+    (USD), PAS forcément le prix de la paire tradée : pour USDJPY les deux
+    sont la même chose par construction, mais pour une autre paire cotée en
+    JPY (EURJPY, GBPJPY...) c'est le taux USDJPY qui doit être passé ici — le
+    taux de la paire elle-même donnerait une perte en EUR/GBP, pas en USD.
+    Voir tasks.py (candle["lot_rate"]) et mirror_follower.py
+    (compute_follower_lot_by_strategy) pour où cette conversion est choisie.
 
     Port direct de l'ancien src/lib/scenarios/shared.js computeLotSize (supprimé —
     ce fichier est maintenant la seule implémentation vivante, à garder cohérente
@@ -199,11 +207,15 @@ def resolve_risk_amount(task, account_size):
     return (task["risk"] / 100) * account_size if account_size else None
 
 
-def finish_sell_order(entry_price, sl, tp, candle_close, task, account_size):
+def finish_sell_order(entry_price, sl, tp, lot_rate, task, account_size):
     """Vérifie l'ordre SL > Entrée > TP et le verrou RRP global (guard_rrp,
     rrp_guard.py), calcule le lot, et construit le résultat "matched".
     Partagé par Sell 2/3/4 (Sell 1 a sa propre logique d'entrée manuelle,
-    donc son propre code équivalent)."""
+    donc son propre code équivalent).
+
+    `lot_rate` : taux JPY->USD à utiliser pour compute_lot_size (voir son
+    docstring) — PAS forcément le close de la paire tradée, voir
+    candle["lot_rate"] dans tasks.py."""
     entry_price = apply_manual_entry(task, entry_price)
     sl, tp = apply_manual_override(task, sl, tp)
     if not (sl > entry_price > tp):
@@ -212,12 +224,12 @@ def finish_sell_order(entry_price, sl, tp, candle_close, task, account_size):
             "reason": f"Ordre incohérent (SL {sl} / Entrée {entry_price} / TP {tp})",
         }
 
-    rrp_rejection = guard_rrp(entry_price, sl, tp)
+    rrp_rejection = guard_rrp(entry_price, sl, tp, symbol=task.get("symbol") or PRICE_SYMBOL)
     if rrp_rejection:
         return rrp_rejection
 
     risk_amount = resolve_risk_amount(task, account_size)
-    lot = compute_lot_size(risk_amount, entry_price, sl, candle_close)
+    lot = compute_lot_size(risk_amount, entry_price, sl, lot_rate)
 
     return {
         "matched": True,
@@ -229,11 +241,13 @@ def finish_sell_order(entry_price, sl, tp, candle_close, task, account_size):
     }
 
 
-def finish_buy_order(entry_price, sl, tp, candle_close, task, account_size):
+def finish_buy_order(entry_price, sl, tp, lot_rate, task, account_size):
     """Équivalent de finish_sell_order pour un achat : vérifie SL < Entrée <
     TP (ordre inversé par rapport à la vente) et le verrou RRP global
     (guard_rrp, rrp_guard.py), calcule le lot, construit le résultat
-    "matched". Partagé par Buy 2/3/4."""
+    "matched". Partagé par Buy 2/3/4.
+
+    `lot_rate` : voir finish_sell_order."""
     entry_price = apply_manual_entry(task, entry_price)
     sl, tp = apply_manual_override(task, sl, tp)
     if not (sl < entry_price < tp):
@@ -242,12 +256,12 @@ def finish_buy_order(entry_price, sl, tp, candle_close, task, account_size):
             "reason": f"Ordre incohérent (SL {sl} / Entrée {entry_price} / TP {tp})",
         }
 
-    rrp_rejection = guard_rrp(entry_price, sl, tp)
+    rrp_rejection = guard_rrp(entry_price, sl, tp, symbol=task.get("symbol") or PRICE_SYMBOL)
     if rrp_rejection:
         return rrp_rejection
 
     risk_amount = resolve_risk_amount(task, account_size)
-    lot = compute_lot_size(risk_amount, entry_price, sl, candle_close)
+    lot = compute_lot_size(risk_amount, entry_price, sl, lot_rate)
 
     return {
         "matched": True,

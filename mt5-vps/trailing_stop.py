@@ -144,7 +144,7 @@ def _current_candle_time(m, timeframe):
     return int(rates[0]["time"])
 
 
-def _last_closed_candle(m, timeframe):
+def _last_closed_candle(m, timeframe, symbol=PRICE_SYMBOL):
     """La dernière bougie H1/H4 CLÔTURÉE — jamais celle en cours de
     formation. Ex : position activée à 10h55, palier suivant à 11h ou 12h
     (selon heure hiver/été) -> on veut la bougie 07h-11h (ou -12h), pas
@@ -152,9 +152,15 @@ def _last_closed_candle(m, timeframe):
 
     Position 1 (pas 0) demandée directement à MT5 = la bougie juste avant
     celle en cours — on ne calcule aucune heure nous-mêmes, donc aucun
-    risque de décalage été/hiver ou broker."""
+    risque de décalage été/hiver ou broker.
+
+    `symbol` : le close utilisé pour trailer une position doit venir de SA
+    PROPRE paire (EURJPY/GBPJPY ont chacune leur propre prix), pas
+    forcément PRICE_SYMBOL — voir check_trailing_stop, qui appelle ceci une
+    fois par symbole distinct réellement en position, pas une fois pour
+    tous."""
     tf_constant = getattr(m, _TF_CONSTANTS[timeframe])
-    rates = m.copy_rates_from_pos(PRICE_SYMBOL, tf_constant, 1, 1)
+    rates = m.copy_rates_from_pos(symbol, tf_constant, 1, 1)
     if rates is None or len(rates) == 0:
         return None
     return rates[0]
@@ -296,7 +302,9 @@ def _check_closed(db, m, tracked_docs):
     requête Firestore par tour (partagée avec _check_sl_drift — voir
     l'incident 429 Quota exceeded, causé par cette même requête exécutée en
     double, sans le moindre garde-fou, à chaque tour de boucle ~10s)."""
-    open_tickets = {p.ticket for p in (m.positions_get(symbol=PRICE_SYMBOL) or ())}
+    # Pas de filtre symbol= : le ticket (clé Firestore) fait le tri, pas le
+    # symbole — une position suivie sur n'importe quel symbole est détectée.
+    open_tickets = {p.ticket for p in (m.positions_get() or ())}
     for doc in tracked_docs:
         ticket = int(doc.id)
         if ticket in open_tickets:
@@ -356,7 +364,7 @@ SL_DRIFT_TOLERANCE = 0.001  # marge d'arrondi broker, pas un vrai changement en 
 def _check_sl_drift(db, m, tracked_docs):
     """`tracked_docs` : voir _check_closed — même requête partagée, pas
     refaite ici."""
-    open_positions = {p.ticket: p for p in (m.positions_get(symbol=PRICE_SYMBOL) or ())}
+    open_positions = {p.ticket: p for p in (m.positions_get() or ())}
     for doc in tracked_docs:
         ticket = int(doc.id)
         pos = open_positions.get(ticket)
@@ -468,12 +476,22 @@ def check_trailing_stop(db):
 
         _last_processed_candle_time[timeframe] = current_time
 
-        candle = _last_closed_candle(m, timeframe)
-        if candle is None:
-            continue
-        close = float(candle["close"])
-
-        for pos in m.positions_get(symbol=PRICE_SYMBOL) or ():
+        # Une bougie par symbole DISTINCT réellement en position à ce
+        # timeframe (pas une par position) — EURJPY/GBPJPY ont chacune leur
+        # propre close, jamais celui de PRICE_SYMBOL. Pas de filtre symbol=
+        # sur positions_get() : le ticket (clé Firestore) fait le tri, pas
+        # le symbole — une position suivie sur n'importe quel symbole est
+        # détectée.
+        closes_by_symbol = {}
+        for pos in m.positions_get() or ():
             if _resolve_timeframe(db, pos.ticket, pos.comment) != timeframe:
+                continue
+            if pos.symbol not in closes_by_symbol:
+                candle = _last_closed_candle(m, timeframe, pos.symbol)
+                if candle is None:
+                    continue
+                closes_by_symbol[pos.symbol] = float(candle["close"])
+            close = closes_by_symbol.get(pos.symbol)
+            if close is None:
                 continue
             _process_position(db, m, pos, close)

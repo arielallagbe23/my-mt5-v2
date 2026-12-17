@@ -64,7 +64,7 @@ def handle_account_order_request(db, doc, m, vps_id, account_size, magic, dry_ru
     # Verrou RRP global (rrp_guard.py) : check de CONSTRUCTION. Couvre aussi
     # le cas "pas de TP du tout" (RRP incalculable -> bloqué par sécurité) —
     # avant ce verrou, un ordre manuel sans TP était accepté.
-    rrp_rejection = guard_rrp(entry, sl, tp)
+    rrp_rejection = guard_rrp(entry, sl, tp, symbol=symbol)
     if rrp_rejection:
         result["error"] = rrp_rejection["reason"]
         ref.update({"status": "done"})
@@ -139,7 +139,7 @@ def handle_account_order_request(db, doc, m, vps_id, account_size, magic, dry_ru
 
     # Verrou RRP global : seconde vérification, juste avant l'envoi réel
     # (défense en profondeur).
-    preexec_block = guard_rrp(entry, sl, tp)
+    preexec_block = guard_rrp(entry, sl, tp, symbol=symbol)
     if preexec_block:
         result["error"] = preexec_block["reason"]
         ref.update({"status": "done"})

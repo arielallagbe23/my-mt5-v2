@@ -30,14 +30,24 @@ déclenché) : en mode Hedging, l'ordre garde le même ticket en devenant une
 position, donc le même suivi (_mirrored_tickets) gère les deux étapes sans
 distinction ni double mirroring.
 
-Aucune décision de trading ici : ce compte ne fait qu'imiter le compte
-principal (ouverture, ajustement SL/TP, clôture), jamais évaluer de
-scénario lui-même — le compte principal reste le seul "cerveau". C'est
-pourquoi ce fichier n'appelle PAS rrp_guard.guard_rrp() : il recopie tel
-quel le SL/TP déjà validé par le principal (voir _open_mirror/
-_open_pending_mirror/_update_mirror_sltp) plutôt que de prendre sa propre
-décision d'entrée — le verrou a déjà fait son travail une fois, côté
-principal.
+Aucune décision de trading ici pour le miroir USDJPY : ce compte ne fait
+qu'imiter le compte principal (ouverture, ajustement SL/TP, clôture),
+jamais évaluer de scénario lui-même — le compte principal reste le seul
+"cerveau" pour cette paire-là. C'est pourquoi le miroir n'appelle PAS
+rrp_guard.guard_rrp() : il recopie tel quel le SL/TP déjà validé par le
+principal (voir _open_mirror/_open_pending_mirror/_update_mirror_sltp)
+plutôt que de prendre sa propre décision d'entrée — le verrou a déjà fait
+son travail une fois, côté principal.
+
+Multi-actifs (task_signals, voir tasks.py et _execute_task_signal) : pour
+un symbole que MASTER lui-même ne trade jamais (EURJPY/GBPJPY non activés
+sur son propre compte), il n'y a tout simplement aucune position MASTER à
+imiter — ce process exécute alors DIRECTEMENT le signal de la tâche, mais
+SEULEMENT si CE compte a explicitement activé ce symbole
+(account_settings/{FOLLOWER_ID}.symbols, voir Mes comptes). Le "cerveau"
+(évaluation de la condition, et donc le verrou RRP) reste côté MASTER
+(tasks.py) ; ce qui change ici, c'est seulement QUI exécute l'ordre une
+fois la condition remplie.
 
 À lancer comme un process à part entière (`python mirror_follower.py`),
 connecté à un DEUXIÈME terminal MT5 (jamais le même que le compte
@@ -61,9 +71,15 @@ import threading
 import time
 import traceback
 
+from google.api_core.exceptions import ResourceExhausted
+
 from account_order import command_doc_id, handle_account_order_request
 from mt5_client import ensure_mt5
 from scenario_shared import RISK_STRATEGY_PRESETS, compute_auto_risk, compute_growth_percent, compute_lot_size
+
+# Durée d'attente après un throttle Firestore (429 ResourceExhausted) avant de
+# retenter — voir la même constante et la même logique dans mt5_status.py.
+QUOTA_COOLDOWN_SECONDS = 60
 
 # Windows ouvre souvent la console avec l'ancien codepage (cp1252), qui ne
 # sait pas encoder certains caractères utilisés dans nos messages (ex: "→")
@@ -133,17 +149,25 @@ _account_size_cache = {}
 # prévient automatiquement dès qu'un document change, pas de lecture entre
 # deux changements réels (contrairement à un .stream() à chaque tour).
 #
-# _positions_ready / _orders_ready : au tout premier démarrage, un écouteur
-# met un court instant à livrer son premier résultat — tant que ce n'est
-# pas fait, le cache est vide alors que le compte principal a peut-être
-# déjà des positions ouvertes. Sans ce garde-fou, sync_mirror agirait sur
-# une image incomplète et pourrait croire (à tort) que tout a fermé côté
-# principal, et fermer des miroirs par erreur.
+# task_signals (3e écouteur) : PAS l'état d'une position MASTER — ce sont
+# les signaux de tâches multi-actifs (voir tasks.py, _publish_task_signal),
+# qui existent même quand MASTER ne trade jamais lui-même le symbole. Même
+# mécanisme d'écoute temps réel que les deux autres, pour la même raison
+# (pas de lecture répétée d'une collection qui ne change presque jamais).
+#
+# _positions_ready / _orders_ready / _signals_ready : au tout premier
+# démarrage, un écouteur met un court instant à livrer son premier résultat
+# — tant que ce n'est pas fait, le cache est vide alors que le compte
+# principal a peut-être déjà des positions ouvertes. Sans ce garde-fou,
+# sync_mirror agirait sur une image incomplète et pourrait croire (à tort)
+# que tout a fermé côté principal, et fermer des miroirs par erreur.
 _master_state_lock = threading.Lock()
 _master_positions_cache = {}
 _master_orders_cache = {}
+_task_signals_cache = {}
 _positions_ready = False
 _orders_ready = False
+_signals_ready = False
 _master_state_listeners_started = False
 _listeners_started_at = None
 
@@ -176,14 +200,24 @@ def _on_orders_snapshot(query_snapshot, changes, read_time):
         _orders_ready = True
 
 
+def _on_task_signals_snapshot(query_snapshot, changes, read_time):
+    global _signals_ready
+    with _master_state_lock:
+        _task_signals_cache.clear()
+        for doc in query_snapshot:
+            _task_signals_cache[doc.id] = doc.to_dict()
+        _signals_ready = True
+
+
 def _start_master_state_listeners(db):
-    """Démarre les deux écouteurs une seule fois (threads gérés par le SDK
+    """Démarre les trois écouteurs une seule fois (threads gérés par le SDK
     Firestore) — idempotent, sans effet si déjà démarrés."""
     global _master_state_listeners_started, _listeners_started_at
     if _master_state_listeners_started:
         return
     db.collection("mirror_positions").on_snapshot(_on_positions_snapshot)
     db.collection("mirror_orders").on_snapshot(_on_orders_snapshot)
+    db.collection("task_signals").on_snapshot(_on_task_signals_snapshot)
     _master_state_listeners_started = True
     _listeners_started_at = time.time()
 
@@ -207,20 +241,39 @@ def _account_size(db, vps_id):
     return value
 
 
-# riskStrategy change rarement (changé à la main sur Mes comptes) — même
+# account_settings change rarement (changé à la main sur Mes comptes) — même
 # cache 60s que _account_size, pour ne pas relire Firestore à chaque tour.
-_risk_strategy_cache = {}
+# Clé = vps_id SEUL (PAS (vps_id, symbol)) : un seul document contient déjà
+# tous les symboles, donc une seule lecture suffit pour les résoudre tous —
+# une clé par symbole relirait jusqu'à 3x le même doc à chaque expiration de
+# cache, pour rien.
+_account_settings_cache = {}
 
 
-def _risk_strategy(db, vps_id):
-    cached = _risk_strategy_cache.get(vps_id)
+def _account_settings(db, vps_id):
+    cached = _account_settings_cache.get(vps_id)
     if cached is not None and (time.time() - cached[1]) < ACCOUNT_SIZE_CACHE_SECONDS:
         return cached[0]
 
     doc = db.collection("account_settings").document(vps_id).get()
-    value = doc.to_dict().get("riskStrategy") if doc.exists else None
-    _risk_strategy_cache[vps_id] = (value, time.time())
-    return value
+    data = doc.to_dict() if doc.exists else {}
+    _account_settings_cache[vps_id] = (data, time.time())
+    return data
+
+
+def _resolve_symbol_settings(db, vps_id, symbol):
+    """Équivalent Python de resolveSymbolSettings (server/src/routes/account.js,
+    dupliqué ici comme _account_size plus haut : processus séparé, pas de
+    module Firestore partagé entre le serveur Node et le VPS). USDJPY reste
+    toujours activé, piloté par le champ historique `riskStrategy` (legacy,
+    pas de case à cocher) ; les autres symboles sont dans
+    account_settings/{vps_id}.symbols.{symbol}, désactivés par défaut
+    (opt-in explicite, voir Mes comptes)."""
+    data = _account_settings(db, vps_id)
+    if symbol == PRICE_SYMBOL:
+        return {"enabled": True, "riskStrategy": data.get("riskStrategy") or "manual"}
+    entry = (data.get("symbols") or {}).get(symbol) or {}
+    return {"enabled": bool(entry.get("enabled", False)), "riskStrategy": entry.get("riskStrategy") or "manual"}
 
 
 def compute_follower_lot(master_volume, master_account_size, follower_account_size):
@@ -237,15 +290,22 @@ def compute_follower_lot(master_volume, master_account_size, follower_account_si
     return max(0.01, round(master_volume * ratio, 2))
 
 
-def compute_follower_lot_by_strategy(db, m, follower_account_size, entry, sl):
+def compute_follower_lot_by_strategy(db, m, follower_account_size, entry, sl, symbol=PRICE_SYMBOL):
     """Lot calculé à partir du risque PROPRE à ce suppléant (sa Stratégie de
-    risque choisie sur Mes comptes + SA propre équité live), à la distance
-    entrée/SL de la position/ordre mirroré — complètement indépendant du lot
-    ou du risque réellement utilisé côté compte principal. Retourne None si
-    le suppléant est en mode "manuel" (pas de stratégie à appliquer, voir
-    compute_follower_lot) ou si une donnée nécessaire manque."""
-    strategy = _risk_strategy(db, FOLLOWER_ID)
-    preset = RISK_STRATEGY_PRESETS.get(strategy)
+    risque choisie sur Mes comptes POUR CE SYMBOLE + SA propre équité live),
+    à la distance entrée/SL de la position/ordre mirroré ou du signal de
+    tâche — complètement indépendant du lot ou du risque réellement utilisé
+    côté compte principal. Retourne None si le suppléant est en mode
+    "manuel" (pas de stratégie à appliquer, voir compute_follower_lot) ou si
+    une donnée nécessaire manque.
+
+    `symbol` : sert UNIQUEMENT à résoudre les réglages/risque (voir
+    _resolve_symbol_settings) — PAS la conversion JPY->USD ci-dessous, qui
+    reste TOUJOURS basée sur le taux USDJPY, peu importe l'actif tradé (même
+    raison que candle["lot_rate"] dans tasks.py : diviser par le taux
+    EURJPY/GBPJPY donnerait une perte en EUR/GBP, pas en USD)."""
+    settings = _resolve_symbol_settings(db, FOLLOWER_ID, symbol)
+    preset = RISK_STRATEGY_PRESETS.get(settings["riskStrategy"])
     if preset is None:
         return None
 
@@ -324,6 +384,96 @@ def _save_state(db):
         return
     db.collection("mirror_state").document(FOLLOWER_ID).set({"tickets": _mirrored_tickets})
     _last_saved_tickets = dict(_mirrored_tickets)
+
+
+# task_id -> ticket suppléant (int), -1 si dry-run (pas de vrai ticket), ou
+# None si le signal a été ignoré sans être exécuté (trop vieux, voir
+# TASK_SIGNAL_MAX_AGE_SECONDS) — distinct de _mirrored_tickets : un signal
+# de tâche n'est PAS une position mirroitée en continu (pas de SL/TP suivi
+# ici une fois posé, contrairement au miroir USDJPY, voir
+# _execute_task_signal), juste "déjà traité une fois, ne jamais retenter".
+_handled_task_signals = {}
+_last_saved_handled_signals = None
+
+# Au-delà de cet âge, un signal de tâche est ignoré sans être exécuté (le
+# prix d'entrée calculé au déclenchement est sans doute trop loin du marché
+# actuel) — évite qu'activer une paire longtemps après coup ne déclenche
+# soudainement l'exécution d'un signal très ancien. Même ordre de grandeur
+# que SPREAD_WAIT_TIMEOUT_SECONDS côté tasks.py.
+TASK_SIGNAL_MAX_AGE_SECONDS = 60 * 60
+
+
+def _load_signal_state(db):
+    global _handled_task_signals, _last_saved_handled_signals
+    doc = db.collection("task_signal_state").document(FOLLOWER_ID).get()
+    _handled_task_signals = doc.to_dict().get("handled", {}) if doc.exists else {}
+    _last_saved_handled_signals = dict(_handled_task_signals)
+
+
+def _save_signal_state(db):
+    global _last_saved_handled_signals
+    if _handled_task_signals == _last_saved_handled_signals:
+        return
+    db.collection("task_signal_state").document(FOLLOWER_ID).set({"handled": _handled_task_signals})
+    _last_saved_handled_signals = dict(_handled_task_signals)
+
+
+def _execute_task_signal(db, m, follower_account_size, task_id, signal):
+    """Exécute un signal de tâche multi-actifs (task_signals/{task_id}, voir
+    _publish_task_signal dans tasks.py) sur CE compte, SEULEMENT si CE
+    compte a explicitement activé le symbole concerné — indépendamment de
+    ce que MASTER fait (ou ne fait pas) sur son propre compte.
+
+    Toujours un ordre EN ATTENTE (Buy/Sell Limit — scenario_shared.py ne
+    produit jamais d'autre type de résultat), même convention que
+    _open_pending_mirror (type_filling RETURN, magic/comment dédiés).
+
+    PAS de gestion de trailing stop ici, volontairement : le miroir USDJPY
+    suit le SL courant de MASTER (lui-même ajusté par trailing_stop.py) —
+    mais il n'y a ici aucune position MASTER à suivre pour un symbole qu'il
+    ne trade pas. Le SL/TP posé reste donc fixe."""
+    symbol = signal["symbol"]
+    settings = _resolve_symbol_settings(db, FOLLOWER_ID, symbol)
+    if not settings["enabled"]:
+        return  # pas activé sur ce compte — on retentera au prochain tour (coût négligeable, lecture en cache)
+
+    lot = compute_follower_lot_by_strategy(
+        db, m, follower_account_size, signal["entry"], signal["sl"], symbol=symbol
+    )
+    if lot is None:
+        print(f"[SIGNAL] {task_id} ({symbol}) : stratégie de risque absente ou donnée manquante, réessai au prochain tour")
+        return  # pas marqué "handled" : on retente tant que la donnée manque
+
+    m.symbol_select(symbol, True)
+
+    if DRY_RUN:
+        print(f"[SIGNAL] (dry-run) ouvrirait {symbol} {signal['orderType']} lot={lot} @ {signal['entry']} (tâche {task_id})")
+        _handled_task_signals[task_id] = -1
+        return
+
+    order_type = m.ORDER_TYPE_SELL_LIMIT if signal["orderType"] == "Sell Limit" else m.ORDER_TYPE_BUY_LIMIT
+    res = m.order_send({
+        "action": m.TRADE_ACTION_PENDING,
+        "symbol": symbol,
+        "volume": lot,
+        "type": order_type,
+        "price": float(signal["entry"]),
+        "sl": float(signal["sl"]),
+        "tp": float(signal["tp"]),
+        "deviation": 20,
+        "magic": MAGIC,
+        "comment": f"signal-{task_id}"[:28],
+        "type_time": m.ORDER_TIME_GTC,
+        "type_filling": m.ORDER_FILLING_RETURN,
+    })
+
+    if res is None or res.retcode != m.TRADE_RETCODE_DONE:
+        error = str(m.last_error()) if res is None else res.comment
+        print(f"[SIGNAL] échec exécution du signal {task_id} ({symbol}) : {error}")
+        return  # pas marqué "handled" : retenté au prochain tour (ex: marché fermé)
+
+    _handled_task_signals[task_id] = res.order
+    print(f"[SIGNAL] exécuté : {symbol} {signal['orderType']} lot={lot} ticket={res.order} (tâche {task_id})")
 
 
 def _open_mirror(m, master_ticket, master_pos, lot):
@@ -496,17 +646,18 @@ def sync_mirror(db):
 
     _start_master_state_listeners(db)
     with _master_state_lock:
-        if not (_positions_ready and _orders_ready):
+        if not (_positions_ready and _orders_ready and _signals_ready):
             elapsed = time.time() - _listeners_started_at
             if elapsed > LISTENER_STARTUP_WARNING_SECONDS:
                 print(
                     f"[MIRROR] ATTENTION : écouteur(s) Firestore toujours pas prêt(s) après {elapsed:.0f}s "
-                    f"(positions_ready={_positions_ready} orders_ready={_orders_ready}) — "
+                    f"(positions_ready={_positions_ready} orders_ready={_orders_ready} signals_ready={_signals_ready}) — "
                     "vérifie la connexion réseau et les permissions Firestore, aucun mirroring en cours"
                 )
             return  # écouteurs pas encore synchronisés, on attend
         master_positions = dict(_master_positions_cache)
         master_orders = dict(_master_orders_cache)
+        task_signals = dict(_task_signals_cache)
 
     follower_positions = {p.ticket: p for p in (m.positions_get(symbol=PRICE_SYMBOL) or ())}
     follower_orders = {o.ticket: o for o in (m.orders_get(symbol=PRICE_SYMBOL) or ())}
@@ -581,6 +732,22 @@ def sync_mirror(db):
 
     _save_state(db)
 
+    # 4. Signaux de tâches multi-actifs (task_signals, voir tasks.py) — PAS
+    # le miroir ci-dessus : pas la copie d'une position déjà ouverte sur
+    # MASTER, mais l'exécution directe d'un ordre déclenché par une tâche,
+    # pour les symboles que CE compte a explicitement activés (y compris des
+    # symboles que MASTER lui-même ne trade jamais).
+    for task_id, signal in task_signals.items():
+        if task_id in _handled_task_signals:
+            continue
+        age_seconds = time.time() - (signal.get("ts", 0) / 1000)
+        if age_seconds > TASK_SIGNAL_MAX_AGE_SECONDS:
+            _handled_task_signals[task_id] = None  # trop vieux, jamais exécuté, mais plus jamais retenté non plus
+            continue
+        _execute_task_signal(db, m, follower_account_size, task_id, signal)
+
+    _save_signal_state(db)
+
 
 if __name__ == "__main__":
     from google.cloud import firestore
@@ -596,12 +763,37 @@ if __name__ == "__main__":
     _follower_boot_time = time.time()
     db = firestore.Client.from_service_account_json(SA_PATH)
     print(f"[BOOT] FOLLOWER_ID={FOLLOWER_ID} | terminal={TERMINAL_PATH} | dry_run={DRY_RUN} | poll={POLL_INTERVAL}s")
-    _load_state(db)
+
+    # _load_state/_load_signal_state tournent AVANT la boucle principale, donc
+    # AVANT son propre filet de sécurité (le except ResourceExhausted plus
+    # bas) — un throttle Firestore actif pile au démarrage de CE process
+    # tuerait sinon le process entier avant même d'avoir pu démarrer. Même
+    # logique de pause que la boucle principale, en boucle jusqu'à ce que ça
+    # passe.
+    for load_fn, label in ((_load_state, "_load_state"), (_load_signal_state, "_load_signal_state")):
+        while True:
+            try:
+                load_fn(db)
+                break
+            except ResourceExhausted:
+                print(f"[BOOT] Firestore throttle (429) pendant {label} — pause de {QUOTA_COOLDOWN_SECONDS}s avant de réessayer")
+                time.sleep(QUOTA_COOLDOWN_SECONDS)
 
     while True:
         try:
             sync_mirror(db)
+            time.sleep(POLL_INTERVAL)
+        except ResourceExhausted:
+            # Même logique que mt5_status.py (_run_safely) : un throttle
+            # Firestore actif (429) ne se résout pas en retentant presque
+            # immédiatement avec le même pic de requêtes — on attend
+            # nettement plus longtemps avant de reprendre.
+            print(
+                f"[LOOP] Firestore throttle (429 ResourceExhausted) — pause de "
+                f"{QUOTA_COOLDOWN_SECONDS}s avant de reprendre"
+            )
+            time.sleep(QUOTA_COOLDOWN_SECONDS)
         except Exception:
             print("[LOOP] erreur :")
             traceback.print_exc()
-        time.sleep(POLL_INTERVAL)
+            time.sleep(POLL_INTERVAL)

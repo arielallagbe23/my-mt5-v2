@@ -99,7 +99,7 @@ def _execute_scheduled_order(db, ref, order_id, order):
     # Verrou RRP global (rrp_guard.py) : check de CONSTRUCTION, dès que
     # l'entrée/SL/TP sont connus — pas la peine d'attendre un spread correct
     # pour un ordre qu'on va de toute façon abandonner.
-    rrp_rejection = guard_rrp(entry, sl, tp)
+    rrp_rejection = guard_rrp(entry, sl, tp, symbol=symbol)
     if rrp_rejection:
         record_block(
             db,
@@ -181,7 +181,7 @@ def _execute_scheduled_order(db, ref, order_id, order):
     # Verrou RRP global : seconde vérification, juste avant l'envoi réel
     # (défense en profondeur — le check de construction plus haut a déjà
     # filtré ce cas en temps normal).
-    preexec_block = guard_rrp(entry, sl, tp)
+    preexec_block = guard_rrp(entry, sl, tp, symbol=symbol)
     if preexec_block:
         record_block(
             db,

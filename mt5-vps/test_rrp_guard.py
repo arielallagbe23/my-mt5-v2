@@ -1,21 +1,21 @@
 #!/usr/bin/env python3
 """
-test_rrp_guard.py — Vérifie le verrou de sécurité global RRP (rrp_guard.py) :
-l'intervalle [MIN_RRP, MAX_RRP] imposé par la règle produit ("Verrou de
-sécurité global RRP à 1,83", puis borne inférieure 0,80 ajoutée ensuite), le
-blocage d'un RRP absent/invalide, et que record_block() trace + notifie sans
-jamais le faire deux fois pour la même tentative.
+test_rrp_guard.py — Vérifie le verrou de sécurité RRP par actif (rrp_guard.py) :
+l'intervalle propre à chaque symbole (SYMBOL_RRP_RANGES), le blocage d'un RRP
+absent/invalide ou d'un symbole non configuré, et que record_block() trace +
+notifie sans jamais le faire deux fois pour la même tentative.
 
 Script jetable à asserts simples (même convention que test_notify.py) — pas
 de framework de test dans ce projet.
 """
 
-from rrp_guard import MIN_RRP, MAX_RRP, BLOCK_MESSAGE, guard_rrp, record_block
+from rrp_guard import SYMBOL_RRP_RANGES, guard_rrp, record_block
 
-assert MIN_RRP == 0.80, f"MIN_RRP a changé sans mettre à jour ce test : {MIN_RRP}"
-assert MAX_RRP == 1.83, f"MAX_RRP a changé sans mettre à jour ce test : {MAX_RRP}"
+assert SYMBOL_RRP_RANGES["USDJPY"] == (0.80, 1.83), f"USDJPY a changé sans mettre à jour ce test : {SYMBOL_RRP_RANGES['USDJPY']}"
+assert SYMBOL_RRP_RANGES["EURJPY"] == (0.80, 1.83), f"EURJPY a changé sans mettre à jour ce test : {SYMBOL_RRP_RANGES['EURJPY']}"
+assert SYMBOL_RRP_RANGES["GBPJPY"] == (0.80, 1.71), f"GBPJPY a changé sans mettre à jour ce test : {SYMBOL_RRP_RANGES['GBPJPY']}"
 
-# --- Achat (SL < entrée < TP) : chaque RRP de la table "Tests obligatoires".
+# --- Achat (SL < entrée < TP) : chaque RRP de la table, pour chaque actif.
 # Entrée = 0.0 et risque = 1.0 (SL = -1.0) pour que TP = RRP EXACTEMENT, sans
 # aucune erreur d'arrondi flottant d'addition/soustraction à reconstruire —
 # sinon un couple (entrée, SL, TP) réaliste (ex: 100.0 + 0.80) peut retomber
@@ -30,37 +30,64 @@ def buy_tp_for_rrp(rrp):
     return rrp
 
 
+# USDJPY et EURJPY partagent le même intervalle (0,80-1,83) — même table.
+for symbol in ("USDJPY", "EURJPY"):
+    for rrp, expected_allowed in [
+        (0.50, False),
+        (0.79, False),
+        (0.799, False),
+        (0.80, True),
+        (0.90, True),
+        (1.00, True),
+        (1.50, True),
+        (1.83, True),
+        (1.831, False),
+        (1.84, False),
+        (2.00, False),
+    ]:
+        tp = buy_tp_for_rrp(rrp)
+        result = guard_rrp(ENTRY, SL, tp, symbol=symbol)
+        allowed = result is None
+        assert allowed == expected_allowed, f"{symbol} RRP {rrp} : attendu allowed={expected_allowed}, obtenu {allowed}"
+        if not allowed:
+            assert result["rrpBlocked"] is True
+            assert abs(result["rrp"] - rrp) < 1e-9
+        print(f"[OK] {symbol} RRP {rrp} -> {'autorisé' if allowed else 'bloqué'}")
+
+# GBPJPY : même borne basse (0,80), mais borne haute différente (1,71 au
+# lieu de 1,83) — 1,75 est autorisé pour USDJPY/EURJPY mais bloqué ici.
 for rrp, expected_allowed in [
     (0.50, False),
     (0.79, False),
-    (0.799, False),
     (0.80, True),
-    (0.90, True),
     (1.00, True),
-    (1.50, True),
-    (1.83, True),
-    (1.831, False),
-    (1.84, False),
+    (1.71, True),
+    (1.711, False),
+    (1.75, False),
+    (1.83, False),
     (2.00, False),
 ]:
     tp = buy_tp_for_rrp(rrp)
-    result = guard_rrp(ENTRY, SL, tp)
+    result = guard_rrp(ENTRY, SL, tp, symbol="GBPJPY")
     allowed = result is None
-    assert allowed == expected_allowed, f"RRP {rrp} : attendu allowed={expected_allowed}, obtenu {allowed}"
-    if not allowed:
-        assert result["reason"] == BLOCK_MESSAGE
-        assert result["rrpBlocked"] is True
-        assert abs(result["rrp"] - rrp) < 1e-9
-    print(f"[OK] RRP {rrp} -> {'autorisé' if allowed else 'bloqué'}")
+    assert allowed == expected_allowed, f"GBPJPY RRP {rrp} : attendu allowed={expected_allowed}, obtenu {allowed}"
+    print(f"[OK] GBPJPY RRP {rrp} -> {'autorisé' if allowed else 'bloqué'}")
 
 # --- Vente (SL > entrée > TP), même intervalle, sens inversé. ---
 sell_entry, sell_sl = 0.0, 1.0  # risque = 1.0, mêmes raisons qu'au-dessus
-for rrp, expected_allowed in [(0.79, False), (0.80, True), (1.83, True), (1.831, False)]:
+for symbol, rrp, expected_allowed in [
+    ("USDJPY", 0.79, False),
+    ("USDJPY", 0.80, True),
+    ("USDJPY", 1.83, True),
+    ("USDJPY", 1.831, False),
+    ("GBPJPY", 1.71, True),
+    ("GBPJPY", 1.75, False),
+]:
     tp = -rrp
-    result = guard_rrp(sell_entry, sell_sl, tp)
+    result = guard_rrp(sell_entry, sell_sl, tp, symbol=symbol)
     allowed = result is None
-    assert allowed == expected_allowed, f"Vente RRP {rrp} : attendu {expected_allowed}, obtenu {allowed}"
-print("[OK] Vente : bornes symétriques correctes")
+    assert allowed == expected_allowed, f"Vente {symbol} RRP {rrp} : attendu {expected_allowed}, obtenu {allowed}"
+print("[OK] Vente : bornes symétriques correctes, par actif")
 
 # --- RRP absent ou invalide : bloqué par sécurité, pas une exception. ---
 for entry, sl, tp, label in [
@@ -69,20 +96,28 @@ for entry, sl, tp, label in [
     (100.0, 100.0, 101.0, "SL == entrée (risque nul)"),
     ("abc", 99.0, 101.0, "entrée non numérique"),
 ]:
-    result = guard_rrp(entry, sl, tp)
+    result = guard_rrp(entry, sl, tp, symbol="USDJPY")
     assert result is not None, f"{label} : aurait dû être bloqué"
     assert result["rrp"] is None
-    assert result["reason"] == BLOCK_MESSAGE
     print(f"[OK] {label} -> bloqué (RRP indisponible)")
 
+# --- Symbole absent de SYMBOL_RRP_RANGES (y compris non précisé) : bloqué,
+# pas d'approximation silencieuse avec un range jamais validé pour lui. ---
+for symbol in (None, "XAUUSD", "AUDUSD"):
+    result = guard_rrp(ENTRY, SL, 1.00, symbol=symbol)
+    assert result is not None, f"symbole {symbol} non configuré aurait dû être bloqué"
+    assert result["rrpBlocked"] is True
+print("[OK] Symbole non configuré -> bloqué (aucun range par défaut)")
+
 # --- Pas d'arrondi avant comparaison : juste sous/au-dessus de CHAQUE borne,
-# même à une distance infime. ---
+# même à une distance infime (vérifié sur GBPJPY, bornes différentes de USDJPY). ---
 epsilon = 1e-6
-assert guard_rrp(ENTRY, SL, buy_tp_for_rrp(MIN_RRP - epsilon)) is not None
-assert guard_rrp(ENTRY, SL, buy_tp_for_rrp(MIN_RRP + epsilon)) is None
-assert guard_rrp(ENTRY, SL, buy_tp_for_rrp(MAX_RRP - epsilon)) is None
-assert guard_rrp(ENTRY, SL, buy_tp_for_rrp(MAX_RRP + epsilon)) is not None
-print("[OK] Comparaison sans arrondi correcte au voisinage immédiat des deux bornes")
+min_rrp, max_rrp = SYMBOL_RRP_RANGES["GBPJPY"]
+assert guard_rrp(ENTRY, SL, buy_tp_for_rrp(min_rrp - epsilon), symbol="GBPJPY") is not None
+assert guard_rrp(ENTRY, SL, buy_tp_for_rrp(min_rrp + epsilon), symbol="GBPJPY") is None
+assert guard_rrp(ENTRY, SL, buy_tp_for_rrp(max_rrp - epsilon), symbol="GBPJPY") is None
+assert guard_rrp(ENTRY, SL, buy_tp_for_rrp(max_rrp + epsilon), symbol="GBPJPY") is not None
+print("[OK] Comparaison sans arrondi correcte au voisinage immédiat des deux bornes (GBPJPY)")
 
 
 # --- record_block() : trace Firestore + notification, dédoublonnée par
@@ -120,11 +155,10 @@ db = _FakeDb()
 record_block(db, symbol="USDJPY", timeframe="H4", rrp=2.10, entry=150.0, sl=149.0, tp=152.1, mode="tache_programmee", attempt_key="task-1")
 assert len(db.collection("rrp_blocked_attempts").added) == 1
 assert len(_notify_calls) == 1
-assert _notify_calls[0][0] == "🛡️ mymT5V2 — Protection du capital"
-assert "USDJPY H4" in _notify_calls[0][1]
-assert "2.10" in _notify_calls[0][1]
-assert "0,80 à 1,83" in _notify_calls[0][1]
-print("[OK] record_block : trace + notification envoyées pour une nouvelle tentative")
+assert _notify_calls[0][0] == "USDJPY — Position refusée"
+assert "RRP demandé : 2,10" in _notify_calls[0][1]
+assert "0,80 – 1,83" in _notify_calls[0][1]
+print("[OK] record_block : trace + notification envoyées pour une nouvelle tentative (USDJPY)")
 
 # Même attempt_key rejoué (ex: boucle de polling qui réévalue la même tâche
 # en attente) -> ni trace ni notification supplémentaires.
@@ -133,11 +167,14 @@ assert len(db.collection("rrp_blocked_attempts").added) == 1, "ne doit pas re-tr
 assert len(_notify_calls) == 1, "ne doit pas re-notifier la même tentative"
 print("[OK] record_block : dédoublonné correctement pour une tentative déjà notifiée")
 
-# Une tentative différente (nouvel attempt_key) doit, elle, repasser — y
-# compris pour un blocage côté borne BASSE cette fois.
-record_block(db, symbol="USDJPY", timeframe="H1", rrp=0.65, entry=151.0, sl=150.0, tp=151.65, mode="ordre_manuel", attempt_key="task-2")
+# Une tentative différente (nouvel attempt_key) doit, elle, repasser — sur
+# GBPJPY cette fois, avec son propre range dans le texte de notification.
+record_block(db, symbol="GBPJPY", timeframe="H1", rrp=1.95, entry=151.0, sl=150.0, tp=152.95, mode="ordre_manuel", attempt_key="task-2")
 assert len(db.collection("rrp_blocked_attempts").added) == 2
 assert len(_notify_calls) == 2
-print("[OK] record_block : une tentative différente notifie bien à nouveau (borne basse incluse)")
+assert _notify_calls[1][0] == "GBPJPY — Position refusée"
+assert "RRP demandé : 1,95" in _notify_calls[1][1]
+assert "0,80 – 1,71" in _notify_calls[1][1]
+print("[OK] record_block : une tentative différente notifie bien à nouveau, avec le range propre à GBPJPY")
 
 print("\nTous les tests du verrou RRP sont passés.")

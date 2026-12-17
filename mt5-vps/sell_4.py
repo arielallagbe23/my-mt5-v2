@@ -26,4 +26,4 @@ def evaluate_sell_4(task, candle, account_size, golden_low, sl1, tp1):
     else:
         tp = tp1
 
-    return finish_sell_order(entry_price, sl1, tp, candle["close"], task, account_size)
+    return finish_sell_order(entry_price, sl1, tp, candle["lot_rate"], task, account_size)

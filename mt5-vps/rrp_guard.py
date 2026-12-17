@@ -1,12 +1,12 @@
 """
 rrp_guard.py — Verrou de sécurité GLOBAL sur le ratio récompense/risque
-(RRP) : aucune position dont le RRP initial sort de l'intervalle
-[MIN_RRP, MAX_RRP] ne doit jamais atteindre MT5, quel que soit le mécanisme
-qui la déclenche (tâche programmée Buy/Sell 1-4, ordre manuel, ordre
-différé/programmé, ajustement d'un ordre en attente, API). Décision de
-gestion du risque de l'utilisateur ("Verrou de sécurité global RRP à 1,83",
-puis borne inférieure 0,80 ajoutée ensuite), pas un simple garde-fou
-technique — donc un seul point de vérité ici plutôt qu'une constante
+(RRP) : aucune position dont le RRP initial sort de l'intervalle autorisé
+pour SON actif (voir SYMBOL_RRP_RANGES) ne doit jamais atteindre MT5, quel
+que soit le mécanisme qui la déclenche (tâche programmée Buy/Sell 1-4,
+ordre manuel, ordre différé/programmé, ajustement d'un ordre en attente,
+API). Décision de gestion du risque de l'utilisateur (verrou global à 1,83,
+puis borne inférieure 0,80, puis seuils différenciés par actif à partir des
+backtests Kondo V2) — un seul point de vérité ici plutôt qu'une constante
 dupliquée dans chaque module appelant.
 
 guard_rrp() est une fonction PURE (aucun accès Firestore/réseau) : elle est
@@ -34,17 +34,15 @@ import time
 
 from notify import notify
 
-MIN_RRP = 0.80  # borne basse — un RRP trop faible n'est pas non plus
-# autorisé, même décision de gestion du risque que MAX_RRP (voir plus bas).
-MAX_RRP = 1.83  # décision de gestion du risque de l'utilisateur — voir le
-# docstring du module. Observations de backtesting Kondo V2 sur les RRP
-# élevés en USDJPY H4 ; l'intervalle est appliqué globalement même si sa
-# pertinence statistique sur d'autres actifs/timeframes reste à valider.
-
-BLOCK_MESSAGE = (
-    "🛡️ Je ne suis pas programmé pour prendre cette position. Son RRP est en dehors de "
-    "notre intervalle de sécurité autorisé (0,80 à 1,83)."
-)
+# Seuils validés par backtest Kondo V2, par actif — PAS de range par défaut
+# pour un symbole absent de cette table : un actif jamais backtesté n'a pas
+# de seuil à lui prêter, donc guard_rrp() le bloque (voir plus bas), au lieu
+# d'appliquer silencieusement un range qui ne lui a jamais été validé.
+SYMBOL_RRP_RANGES = {
+    "USDJPY": (0.80, 1.83),
+    "EURJPY": (0.80, 1.83),
+    "GBPJPY": (0.80, 1.71),
+}
 
 
 def compute_rrp(entry_price, sl, tp):
@@ -64,19 +62,44 @@ def compute_rrp(entry_price, sl, tp):
     return abs(tp - entry_price) / risk
 
 
-def guard_rrp(entry_price, sl, tp):
-    """Vérifie le verrou RRP ∈ [MIN_RRP, MAX_RRP] (bornes incluses). Retourne
+def _fmt(value):
+    """Décimale française (virgule) pour l'affichage humain (notification,
+    message de blocage) — appliqué à un NOMBRE isolé, jamais à une phrase
+    entière (un .replace(".", ",") sur tout un message corromprait n'importe
+    quel autre point du texte, ex: une abréviation)."""
+    return f"{value:.2f}".replace(".", ",")
+
+
+def _block_message(symbol, rrp_range):
+    if rrp_range is None:
+        return (
+            f"🛡️ Je ne suis pas programmé pour prendre cette position sur {symbol or '—'} : "
+            "aucun intervalle RRP n'est configuré pour cet actif."
+        )
+    min_rrp, max_rrp = rrp_range
+    return (
+        f"🛡️ Je ne suis pas programmé pour prendre cette position. Son RRP est en dehors de "
+        f"notre intervalle de sécurité autorisé pour {symbol} ({_fmt(min_rrp)} à {_fmt(max_rrp)})."
+    )
+
+
+def guard_rrp(entry_price, sl, tp, symbol=None):
+    """Vérifie le verrou RRP pour `symbol` (voir SYMBOL_RRP_RANGES). Retourne
     None si la position est autorisée, sinon un dict de rejet — même forme
     que l'ancien check_max_rrp() de scenario_shared (pour ne rien changer
     aux appelants historiques Buy/Sell 1-4) : {"matched": False, "reason":
     ..., plus "rrpBlocked": True et le détail (rrp/entry/sl/tp) pour la
-    trace et la notification appelées ensuite par record_block()."""
+    trace et la notification appelées ensuite par record_block().
+
+    `symbol` absent ou introuvable dans SYMBOL_RRP_RANGES -> bloqué, même
+    traitement qu'un RRP invalide (voir le docstring du module)."""
+    rrp_range = SYMBOL_RRP_RANGES.get(symbol)
     rrp = compute_rrp(entry_price, sl, tp)
-    if rrp is not None and MIN_RRP <= rrp <= MAX_RRP:
+    if rrp_range is not None and rrp is not None and rrp_range[0] <= rrp <= rrp_range[1]:
         return None
     return {
         "matched": False,
-        "reason": BLOCK_MESSAGE,
+        "reason": _block_message(symbol, rrp_range),
         "rrpBlocked": True,
         "rrp": rrp,
         "entry": entry_price,
@@ -116,14 +139,16 @@ def record_block(db, *, symbol, timeframe, rrp, entry, sl, tp, mode, attempt_key
         "mode": mode,
     })
 
-    rrp_label = f"{rrp:.2f}" if isinstance(rrp, (int, float)) else "indisponible"
-    asset_label = f"{symbol or '—'} {timeframe}" if timeframe else (symbol or "—")
+    rrp_label = _fmt(rrp) if isinstance(rrp, (int, float)) else "indisponible"
+    rrp_range = SYMBOL_RRP_RANGES.get(symbol)
+    range_label = f"{_fmt(rrp_range[0])} – {_fmt(rrp_range[1])}" if rrp_range else "non configuré"
+    title = f"{symbol} — Position refusée" if symbol else "mymT5V2 — Position refusée"
 
     notify(
-        "🛡️ mymT5V2 — Protection du capital",
-        f"Je ne suis pas programmé pour prendre cette position sur {asset_label}. Son RRP de {rrp_label} se "
-        "situe en dehors de notre intervalle autorisé de 0,80 à 1,83.\n\n"
-        "Cette configuration ne respecte pas les règles de discipline que nous avons définies à partir de nos "
-        "analyses de backtesting dans Kondo V2.\n\n"
-        "Je préfère protéger ton capital et attendre une opportunité conforme.",
+        title,
+        "Je ne suis pas programmé pour prendre cette position.\n\n"
+        f"RRP demandé : {rrp_label}.\n\n"
+        f"Range autorisé : {range_label}.\n\n"
+        "Cette configuration ne respecte pas les critères statistiques retenus à partir des "
+        "backtests Kondo V2.",
     )
