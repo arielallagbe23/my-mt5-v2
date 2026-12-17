@@ -85,7 +85,7 @@ def invert_lot_size(lot, entry_price, sl_price, current_price):
 RISK_STRATEGY_PRESETS = {
     "strategy-1": {"tiers": [], "cap_risk": 0.5},
     "strategy-2": {
-        "tiers": [{"threshold": 3.05, "risk": 0.5}, {"threshold": 7.05, "risk": 1}],
+        "tiers": [{"threshold": 2.05, "risk": 0.5}, {"threshold": 5.05, "risk": 1}],
         "cap_risk": 2,
     },
     "strategy-3": {

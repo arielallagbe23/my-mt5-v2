@@ -26,8 +26,8 @@ export const RISK_STRATEGY_PRESETS = {
   'strategy-1': { tiers: [], capRisk: 0.5 },
   'strategy-2': {
     tiers: [
-      { threshold: 3.05, risk: 0.5 },
-      { threshold: 7.05, risk: 1 },
+      { threshold: 2.05, risk: 0.5 },
+      { threshold: 5.05, risk: 1 },
     ],
     capRisk: 2,
   },
