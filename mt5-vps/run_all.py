@@ -69,17 +69,6 @@ if _follower2_terminal_path:
         "FOLLOWER_MAGIC": _read("follower2_magic.txt", "234200"),
     }))
 
-# Compte GBPCAD, totalement détaché du pipeline USDJPY (voir gbpcad_master.py)
-# — même principe que FOLLOWER2 : tant que son fichier de config n'existe
-# pas, ce process n'est tout simplement pas lancé, sans retoucher ce fichier.
-_gbpcad_terminal_path = _read("gbpcad_terminal_path.txt")
-if _gbpcad_terminal_path:
-    PROCESSES.append(("GBPCAD", ["gbpcad_master.py"], {
-        "GBPCAD_ID": _read("gbpcad_id.txt", "gbpcad"),
-        "GBPCAD_TERMINAL_PATH": _gbpcad_terminal_path,
-        "GBPCAD_DRY_RUN": _read("gbpcad_dry_run.txt", "true"),
-    }))
-
 
 def _stream(name, proc):
     for line in proc.stdout:
