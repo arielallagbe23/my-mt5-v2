@@ -10,6 +10,7 @@ import { TasksListPage } from './pages/TasksListPage'
 import { SetOrderPage } from './pages/SetOrderPage'
 import { AccountOrderPage } from './pages/AccountOrderPage'
 import { OrdersPage } from './pages/OrdersPage'
+import { TrailingStopPage } from './pages/TrailingStopPage'
 import { JournalPage } from './pages/JournalPage'
 import { MistakesPage } from './pages/MistakesPage'
 import { AssigneesPage } from './pages/AssigneesPage'
@@ -63,6 +64,7 @@ function App() {
         {page === 'setOrder' && <SetOrderPage />}
         {page === 'accountOrder' && <AccountOrderPage />}
         {page === 'orders' && <OrdersPage />}
+        {page === 'trailingStop' && <TrailingStopPage />}
         {page === 'journal' && <JournalPage />}
         {page === 'mistakes' && <MistakesPage />}
         {page === 'assignees' && <AssigneesPage />}

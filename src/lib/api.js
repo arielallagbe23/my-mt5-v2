@@ -51,6 +51,7 @@ export const api = {
   requestAdjustOrder: (ticket, order) => request(`/api/positions/${ticket}/adjust`, { method: 'POST', body: order }),
   adjustOrderResult: () => request('/api/positions/adjust/result'),
   trailingHistory: (ticket) => request(`/api/positions/${ticket}/trailing-history`),
+  trailingList: () => request('/api/positions/trailing'),
   trades: () => request('/api/trades'),
   syncTrades: () => request('/api/trades/sync', { method: 'POST' }),
   importTrades: (trades) => request('/api/trades/import', { method: 'POST', body: { trades } }),

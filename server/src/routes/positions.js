@@ -142,6 +142,18 @@ router.get('/adjust/result', requireAuth, async (req, res) => {
   res.json(doc.data())
 })
 
+// Tableau de bord "Suivi du Trailing Stop" : TOUS les documents
+// trailing_levels (positions encore suivies ET déjà clôturées — le filtre
+// Ouvertes/Clôturées se fait côté frontend, même principe que le filtre
+// positions/orders dans OrdersPage.jsx). symbol/direction/timeframe sont
+// maintenant stockés sur le doc lui-même (trailing_stop.py), donc une
+// position clôturée reste affichable sans interroger MT5 (positions_get()
+// ne renvoie plus rien une fois la position fermée).
+router.get('/trailing', requireAuth, async (req, res) => {
+  const snapshot = await db.collection('trailing_levels').get()
+  res.json({ positions: snapshot.docs.map((d) => ({ ticket: d.id, ...d.data() })) })
+})
+
 // Historique de suivi (trailing stop + rapport) d'une position, écrit par
 // trailing_stop.py à chaque nouvelle bougie H1/H4 (mt5-vps/trailing_levels/
 // {ticket}/history) — les 20 derniers messages, du plus ancien au plus

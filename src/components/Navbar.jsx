@@ -52,6 +52,7 @@ export function Navbar({ page, onNavigate }) {
                   { key: 'setOrder', label: 'Ordre manuel' },
                   { key: 'accountOrder', label: 'Ordre par compte' },
                   { key: 'orders', label: 'Mes ordres' },
+                  { key: 'trailingStop', label: 'Trailing stop' },
                   { key: 'journal', label: 'PNL' },
                   { key: 'mistakes', label: 'Journal de trading' },
                   { key: 'assignees', label: 'Assignés' },

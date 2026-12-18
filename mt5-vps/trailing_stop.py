@@ -63,14 +63,20 @@ def _entry_and_tp(m, ticket):
 # 3. PALIERS — prix aux niveaux 25/50/75/95% du chemin PE (0%) -> TP (100%),
 #    calculés une fois à l'ouverture et stockés en base pour servir de
 #    référence à chaque nouvelle bougie (survit à un redémarrage du VPS).
-#    "applied" = palier le plus avancé déjà traité (-1 = aucun). "closed" =
-#    la position a fini par disparaître (voir section 8).
+#    "closed" = la position a fini par disparaître (voir section 8).
+#    "applied" : ANCIEN champ (palier de clôture le plus avancé déjà traité,
+#    -1 = aucun) — conservé uniquement pour migrer les documents créés avant
+#    la matrice mèche/clôture (section 5) ; la protection réellement en place
+#    est désormais "current_protection", écrit à chaque bougie.
 # ============================================================
 
 STAGE_PCTS = [25, 50, 75, 95]
 
-# palier atteint -> palier où déplacer le SL (0 = BE). Rien pour 25% (juste
-# un rapport, pas de mouvement).
+# Palier de clôture -> protection (0=BE/25/50). Ne sert plus QUE pour
+# _sl_price (traduire une protection en prix réel) et pour migrer les
+# anciens documents via _protection_from_applied (section 5) — la décision
+# de déplacer le SL ne compare plus jamais un "palier de clôture" à ce dict,
+# voir _target_protection_from_matrix.
 SL_TARGET = {50: 0, 75: 25, 95: 50}
 
 
@@ -80,6 +86,25 @@ def _compute_levels(entry, tp):
     return {pct: round(entry + (tp - entry) * (pct / 100), 3) for pct in STAGE_PCTS}
 
 
+def _price_to_pct(price, entry, tp):
+    """Inverse de _compute_levels : à quel % du chemin PE (0%) -> TP (100%) se
+    trouve CE prix, en continu (pas juste le palier bucket 25/50/75/95). Sert
+    à la fois au tableau de bord ET à la matrice décisionnelle mèche/clôture
+    (section 5) — plus une simple donnée d'affichage depuis que la mèche
+    participe au déclenchement réel."""
+    distance = tp - entry
+    if not distance:
+        return None
+    return ((price - entry) / distance) * 100
+
+
+PROTECTION_LABELS = {None: "SL initial", 0: "BE", 25: "25 %", 50: "50 %"}
+
+
+def _protection_label(value):
+    return PROTECTION_LABELS.get(value, f"{value} %")
+
+
 def _sl_price(entry, levels, sl_pct):
     """Prix réel correspondant à un palier de SL_TARGET : 0 -> entry (BE),
     25 -> levels[25], etc. — jamais un pourcentage abstrait, toujours un
@@ -87,14 +112,22 @@ def _sl_price(entry, levels, sl_pct):
     return entry if sl_pct == 0 else levels[sl_pct]
 
 
-def _store_levels(db, ticket, entry, tp, levels, sl):
+def _store_levels(db, ticket, entry, tp, levels, sl, symbol, direction, timeframe):
     """Stocké en base (Firestore, pas juste en mémoire) pour survivre à un
     redémarrage du VPS et servir de référence à chaque nouvelle bougie.
     `sl` (le SL de la position au moment où on la voit pour la première
     fois) sert de référence pour détecter une modification manuelle plus
     tard (voir _check_sl_drift, section 11) — sans ça, on n'a aucune base
     de comparaison tant que le trailing n'a pas encore bougé le SL une
-    première fois."""
+    première fois.
+
+    `initial_sl` est une copie figée de ce même SL de départ, jamais
+    réécrite ensuite (contrairement à `current_sl`, mis à jour à chaque
+    déplacement réel) — sert à afficher le "SL initial" dans le graphique du
+    tableau de bord sans le perdre une fois le SL bougé. `symbol`/
+    `direction`/`timeframe` permettent d'afficher une carte même pour une
+    position déjà clôturée, sans dépendre de MT5 (positions_get() ne renvoie
+    plus rien une fois la position fermée)."""
     db.collection("trailing_levels").document(str(ticket)).set({
         "entry": entry,
         "tp": tp,
@@ -102,6 +135,10 @@ def _store_levels(db, ticket, entry, tp, levels, sl):
         "applied": -1,
         "closed": False,
         "current_sl": sl,
+        "initial_sl": sl,
+        "symbol": symbol,
+        "direction": direction,
+        "timeframe": timeframe,
     })
 
 
@@ -110,12 +147,6 @@ def _get_tracked(db, ticket):
     n'a encore jamais été vue (premier passage)."""
     doc = db.collection("trailing_levels").document(str(ticket)).get()
     return doc.to_dict() if doc.exists else None
-
-
-def _update_applied(db, ticket, target_pct):
-    """Marque ce palier comme traité, pour ne jamais le retraiter ni
-    reculer le SL à la bougie suivante."""
-    db.collection("trailing_levels").document(str(ticket)).update({"applied": target_pct})
 
 
 def _update_current_sl(db, ticket, sl):
@@ -167,23 +198,109 @@ def _last_closed_candle(m, timeframe, symbol=PRICE_SYMBOL):
 
 
 # ============================================================
-# 5. PALIER ATTEINT — on compare le close de cette bougie aux niveaux de la
-#    section 3, selon le sens de la position (buy/sell).
+# 5. MATRICE DÉCISIONNELLE — mèche (wick) ET clôture décident ENSEMBLE de la
+#    protection cible, pas la clôture seule. La clôture fixe le palier ; une
+#    mèche suffisamment profonde (rejet) peut faire "sauter" la protection
+#    en avance À L'INTÉRIEUR de ce palier, sans attendre que la clôture
+#    elle-même atteigne le palier suivant.
 # ============================================================
 
 
-def _highest_stage_reached(close, levels, is_buy):
-    """Le palier le plus avancé atteint par ce close, selon le sens de la
-    position : pour un achat, le prix doit être MONTÉ au moins jusqu'au
-    niveau (close >= niveau) ; pour une vente, DESCENDU au moins jusque là
-    (close <= niveau) — l'inverse de l'achat. STAGE_PCTS est croissant, donc
-    le dernier palier qui valide la condition est le plus avancé."""
-    reached = None
-    for pct in STAGE_PCTS:
-        price = levels[pct]
-        if (is_buy and close >= price) or (not is_buy and close <= price):
-            reached = pct
-    return reached
+def _protection_rank(value):
+    """Ordonne None (aucune protection, SL initial) < 0 (BE) < 25 < 50 —
+    sert à ne JAMAIS reculer une protection déjà en place (voir
+    _max_protection), même si la bougie courante, prise isolément, en
+    suggérerait une plus faible."""
+    return -1 if value is None else value
+
+
+def _max_protection(a, b):
+    """La protection la plus élevée entre deux candidats — jamais un recul,
+    quelle que soit la bougie la plus récente."""
+    return a if _protection_rank(a) >= _protection_rank(b) else b
+
+
+def _target_protection_from_matrix(close_pct, wick_pct):
+    """Matrice décisionnelle obligatoire (mèche + clôture) :
+
+    Clôture      | Mèche   | Protection cible
+    < 0%         | —       | Aucun changement
+    0 à <25%     | <48%    | Aucun changement
+    0 à <25%     | >=48%   | BE
+    25 à <50%    | <73%    | Aucun changement
+    25 à <50%    | >=73%   | BE
+    50 à <75%    | <93%    | BE
+    50 à <75%    | >=93%   | 25%
+    75 à <95%    | <93%    | 25%
+    75 à <95%    | >=93%   | 50%
+    >=95%        | —       | 50%
+
+    Ne retourne QUE le candidat proposé par CETTE bougie — combiné ensuite
+    via _max_protection avec la protection déjà en place (jamais de recul
+    ici, ni dans cette fonction ni ailleurs). BUY : wick_pct vient du HIGH
+    de la bougie ; SELL : du LOW (déjà résolu par l'appelant, voir
+    _process_position) — cette fonction est agnostique au sens de la
+    position, elle ne reçoit que des % déjà orientés."""
+    if close_pct is None or wick_pct is None or close_pct < 0:
+        return None
+    if close_pct < 25:
+        return 0 if wick_pct >= 48 else None
+    if close_pct < 50:
+        return 0 if wick_pct >= 73 else None
+    if close_pct < 75:
+        return 25 if wick_pct >= 93 else 0
+    if close_pct < 95:
+        return 50 if wick_pct >= 93 else 25
+    return 50
+
+
+def _trigger_reason(close_pct, wick_pct, is_new_stage, new_protection):
+    """Motif lisible affiché dans les cartes/l'historique (cahier des
+    charges : "afficher le véritable motif de déplacement") — reflète
+    EXACTEMENT ce que la matrice a utilisé pour décider (mèche ET clôture),
+    jamais juste "palier atteint"."""
+    if close_pct is None or wick_pct is None:
+        return "donnée indisponible"
+    if close_pct < 0:
+        return "clôture négative — aucun changement"
+    if is_new_stage:
+        return f"mèche {wick_pct:.0f}% / clôture {close_pct:.0f}% → {_protection_label(new_protection)}"
+    return f"mèche {wick_pct:.0f}% / clôture {close_pct:.0f}% — seuil non atteint"
+
+
+def _post_execution_wick(m, symbol, is_buy, since_ts, until_ts):
+    """Mèche réelle (prix le plus favorable atteint pour cette position)
+    entre `since_ts` (ouverture de la position, jamais avant) et `until_ts`
+    (clôture de la bougie) — nécessaire uniquement pour la toute première
+    bougie suivie, qui peut avoir commencé AVANT l'exécution de la position
+    (ex : bougie H4 7h-11h, position ouverte à 9h : toute mèche entre 7h et
+    9h doit être ignorée, mais une mèche à 10h — APRÈS l'exécution — doit
+    compter normalement). Granularité maximale (ticks) quand MT5 les
+    fournit encore pour cette période, repli sur les bougies M1 sinon —
+    toujours bien plus précis qu'une bougie H1/H4 entière. Retourne None si
+    ni les ticks ni les M1 ne renvoient rien (historique broker trop court) :
+    l'appelant retombe alors sur la bougie H1/H4 complète, un pis-aller rare
+    plutôt qu'un crash."""
+    ticks = m.copy_ticks_range(symbol, since_ts, until_ts, m.COPY_TICKS_ALL)
+    if ticks is not None and len(ticks):
+        prices = [float(t["bid"]) for t in ticks if t["bid"]]
+        if prices:
+            return max(prices) if is_buy else min(prices)
+
+    bars = m.copy_rates_range(symbol, m.TIMEFRAME_M1, since_ts, until_ts)
+    if bars is not None and len(bars):
+        return max(float(b["high"]) for b in bars) if is_buy else min(float(b["low"]) for b in bars)
+
+    return None
+
+
+def _protection_from_applied(applied):
+    """Repli de migration : un document trailing_levels créé AVANT ce
+    chantier n'a pas encore de champ "current_protection" — on dérive sa
+    protection déjà en place à partir de l'ancien champ "applied" (palier de
+    clôture), une seule fois, le temps que "current_protection" prenne le
+    relais dès la prochaine bougie analysée."""
+    return SL_TARGET.get(applied)
 
 
 # ============================================================
@@ -209,11 +326,11 @@ def _describe_zone(close, sl, entry, levels, is_buy):
     return f"prix au-delà de {STAGE_LABELS[bounds[-1][0]]}"
 
 
-def _stage_action(target_pct, outcome):
-    """Ce qu'il faut faire pour CE palier, sous forme de texte d'action à
-    coller après la description de zone. None = rien à faire (pas encore
-    25%, déjà dans le rouge, ou palier déjà traité une bougie précédente —
-    voir _process_position, qui ne passe target_pct que s'il est NOUVEAU).
+def _stage_action(new_protection, is_new_stage, outcome):
+    """Ce qu'il faut faire CETTE bougie, sous forme de texte d'action à
+    coller après la description de zone. `is_new_stage` = False -> rien à
+    faire (protection déjà en place au moins aussi élevée, voir
+    _max_protection dans _process_position).
 
     `outcome` (voir _move_sl) dit ce qui s'est RÉELLEMENT passé — le texte ne
     doit jamais annoncer un déplacement qui n'a pas eu lieu. Avant ce
@@ -222,31 +339,21 @@ def _stage_action(target_pct, outcome):
     à X%" alors que l'ordre avait échoué ou que DRY_RUN l'avait simplement
     simulé — symptôme observé : SL resté inchangé malgré la notif, obligeant
     à le déplacer à la main."""
-    if target_pct is None or target_pct == 25:
-        return "rien n'a été fait"
-    if target_pct not in SL_TARGET:
+    if not is_new_stage:
         return "rien n'a été fait"
 
-    sl_pct = SL_TARGET[target_pct]
-    label = "BE" if sl_pct == 0 else f"{sl_pct}%"
-
+    label = _protection_label(new_protection)
     if outcome == "moved":
-        action = f"le SL est passé à {label}"
-    elif outcome == "dry_run":
-        action = f"le SL serait passé à {label} (dry-run, aucun ordre réel envoyé)"
-    else:  # "failed"
-        return f"ÉCHEC du déplacement du SL à {label} — à faire à la main"
-
-    if target_pct == 95:
-        action += " — connecte-toi si tu veux couper à la main"
-    return action
+        return f"le SL est passé à {label}"
+    if outcome == "dry_run":
+        return f"le SL serait passé à {label} (dry-run, aucun ordre réel envoyé)"
+    return f"ÉCHEC du déplacement du SL à {label} — à faire à la main"  # "failed"
 
 
-def _build_message(close, sl, entry, levels, is_buy, target_pct, outcome):
-    """Assemble le message complet : zone + action. `target_pct` doit déjà
-    être None si ce n'est pas un nouveau palier — voir _process_position."""
+def _build_message(close, sl, entry, levels, is_buy, new_protection, is_new_stage, outcome):
+    """Assemble le message complet : zone + action."""
     zone = _describe_zone(close, sl, entry, levels, is_buy)
-    action = _stage_action(target_pct, outcome)
+    action = _stage_action(new_protection, is_new_stage, outcome)
     return f"{zone}, {action}"
 
 
@@ -256,14 +363,18 @@ def _build_message(close, sl, entry, levels, is_buy, target_pct, outcome):
 # ============================================================
 
 
-def _log_report(db, ticket, message, ts):
+def _log_report(db, ticket, message, ts, analysis=None):
     """Historique chronologique de suivi pour CETTE position, horodaté à
     chaque nouvelle bougie — consultable même si une notification push a
-    été manquée (voir le problème du rapport de 11h)."""
-    db.collection("trailing_levels").document(str(ticket)).collection("history").add({
-        "message": message,
-        "ts": ts,
-    })
+    été manquée (voir le problème du rapport de 11h). `analysis` (optionnel) :
+    champs structurés du tableau de bord (wick_pct/close_pct/rejection_pct/
+    previous_protection/current_protection) — absents pour les entrées plus
+    anciennes ou pour les messages hors analyse de bougie (ex: clôture
+    détectée, dérive du SL), le frontend doit tolérer leur absence."""
+    entry = {"message": message, "ts": ts}
+    if analysis:
+        entry.update(analysis)
+    db.collection("trailing_levels").document(str(ticket)).collection("history").add(entry)
 
 
 # ============================================================
@@ -319,6 +430,32 @@ def _check_closed(db, m, tracked_docs):
 # ============================================================
 # 9. DÉPLACEMENT RÉEL DU SL — respecte DRY_RUN comme le reste du VPS.
 # ============================================================
+
+
+def _push_message(symbol, direction, timeframe, previous_protection, current_protection, outcome):
+    """Texte COURT envoyé en notification push — le détail (zone exacte,
+    %, historique complet) reste dans l'app (tableau de bord Trailing
+    Stop), jamais dans la notif elle-même. `_build_message` (plus bas,
+    inchangé) reste la version longue stockée dans trailing_levels/history
+    pour l'app."""
+    header = f"🛡️ {symbol} • {direction} • {timeframe}"
+    prev_label = _protection_label(previous_protection)
+    curr_label = _protection_label(current_protection)
+    if outcome == "failed":
+        return f"⚠️ {symbol} • {direction} • {timeframe}\nÉchec du déplacement du SL."
+    if outcome == "moved":
+        return f"{header}\nSL déplacé de {prev_label} à {curr_label} ✅"
+    if outcome == "dry_run":
+        return f"{header}\nSL déplacé de {prev_label} à {curr_label} (simulation)"
+    return f"{header}\nProtection maintenue à {curr_label}."
+
+
+def _stage95_alert_message(symbol, timeframe):
+    """Alerte DISTINCTE envoyée en plus de _push_message quand le palier 95%
+    vient d'être atteint — avant ce découpage, ce rappel était juste ajouté
+    en fin du message long (_stage_action) ; désormais la notif principale
+    reste courte, donc un second envoi séparé porte ce rappel important."""
+    return f"🎯 {symbol} • {timeframe}\nClôture à 95 % atteinte. Connecte-toi pour vérifier ta position."
 
 
 def _move_sl(m, ticket, symbol, tp, sl_price):
@@ -390,29 +527,81 @@ def _check_sl_drift(db, m, tracked_docs):
 _last_processed_candle_time = {}
 
 
-def _process_position(db, m, pos, close):
-    """Une position suivie, à la clôture d'UNE bougie de son timeframe :
-    calcule/relit ses niveaux, détermine le palier atteint, rapporte, et
-    déplace le SL si c'est un nouveau palier."""
-    ticket = pos.ticket
-    tracked = _get_tracked(db, ticket)
+TIMEFRAME_SECONDS = {"H1": 3600, "H4": 14400}
 
-    if tracked is None:
+
+def _process_position(db, m, pos, candle, timeframe, next_candle_close_at):
+    """Une position suivie, à la clôture d'UNE bougie de son timeframe :
+    calcule/relit ses niveaux, détermine la protection cible via la matrice
+    mèche+clôture (_target_protection_from_matrix, section 5), rapporte, et
+    déplace le SL si cette protection est PLUS ÉLEVÉE que celle déjà en
+    place (jamais un recul — voir _max_protection).
+
+    `candle` : la bougie clôturée complète (close/high/low), pas juste son
+    close — la mèche (high pour un achat, low pour une vente) participe
+    DIRECTEMENT à la décision de déplacement du SL, pas seulement à
+    l'affichage (changement de règle explicitement demandé par
+    l'utilisateur, voir le cahier des charges "Extension du Trailing
+    Stop" — matrice décisionnelle obligatoire)."""
+    ticket = pos.ticket
+    close = float(candle["close"])
+    tracked = _get_tracked(db, ticket)
+    is_buy = pos.type == 0  # POSITION_TYPE_BUY
+    direction = "BUY" if is_buy else "SELL"
+
+    is_first_candle = tracked is None
+    if is_first_candle:
         entry, tp = pos.price_open, pos.tp
         if not tp:
             return  # pas de TP défini, rien à trailer ni à rapporter
         levels = _compute_levels(entry, tp)
-        _store_levels(db, ticket, entry, tp, levels, pos.sl)
-        applied = -1
+        _store_levels(db, ticket, entry, tp, levels, pos.sl, pos.symbol, direction, timeframe)
+        previous_protection = None
+        stage95_already_alerted = False
     else:
         entry = tracked["entry"]
         tp = tracked["tp"]
         levels = {int(pct): price for pct, price in tracked["levels"].items()}
-        applied = tracked.get("applied", -1)
+        previous_protection = (
+            tracked["current_protection"]
+            if "current_protection" in tracked
+            else _protection_from_applied(tracked.get("applied", -1))
+        )
+        stage95_already_alerted = bool(tracked.get("stage95_alerted"))
 
-    is_buy = pos.type == 0  # POSITION_TYPE_BUY
-    target_pct = _highest_stage_reached(close, levels, is_buy)
-    is_new_stage = target_pct is not None and target_pct > applied
+    # Mèche (rejet) ET clôture décident ENSEMBLE de la protection — voir
+    # _target_protection_from_matrix (section 5). BUY : high de la bougie ;
+    # SELL : low — le point le plus favorable réellement atteint, pas
+    # seulement là où le prix a fini par clôturer.
+    #
+    # Première bougie suivie : elle peut avoir commencé AVANT l'exécution de
+    # la position (ouverte en cours de bougie, ex: bougie H4 7h-11h, position
+    # ouverte à 9h) — toute mèche antérieure à l'exécution doit être ignorée,
+    # mais celle survenue APRÈS (ex: à 10h) doit compter normalement. On ne
+    # peut donc pas se contenter du high/low de toute la bougie ni l'ignorer
+    # en bloc : on va chercher le prix le plus favorable réellement atteint
+    # depuis l'ouverture de la position (_post_execution_wick, ticks ou M1).
+    close_pct = _price_to_pct(close, entry, tp)
+    candle_open = int(candle["time"])
+    candle_close = candle_open + TIMEFRAME_SECONDS[timeframe]
+    if is_first_candle:
+        since_ts = max(int(pos.time), candle_open)
+        wick_extreme = _post_execution_wick(m, pos.symbol, is_buy, since_ts, candle_close)
+        # Ni ticks ni M1 disponibles pour confirmer ce qui s'est passé APRÈS
+        # l'exécution (historique broker trop court) -> repli prudent, comme
+        # avant ce correctif : on ignore la mèche entière (equivaut à ne
+        # compter QUE la clôture) plutôt que de risquer de compter un
+        # mouvement antérieur à l'exécution qu'on ne peut pas vérifier.
+        wick_pct = _price_to_pct(wick_extreme, entry, tp) if wick_extreme is not None else close_pct
+    else:
+        wick_extreme = float(candle["high"]) if is_buy else float(candle["low"])
+        wick_pct = _price_to_pct(wick_extreme, entry, tp)
+
+    rejection_pct = (wick_pct - close_pct) if (wick_pct is not None and close_pct is not None) else None
+
+    candidate = _target_protection_from_matrix(close_pct, wick_pct)
+    new_protection = _max_protection(previous_protection, candidate)
+    is_new_stage = _protection_rank(new_protection) > _protection_rank(previous_protection)
 
     # Le déplacement réel du SL est tenté AVANT de construire/notifier le
     # message — jamais après. Avant ce correctif, le message était envoyé
@@ -421,30 +610,51 @@ def _process_position(db, m, pos, close):
     # "le SL est passé à X%" alors que l'ordre venait d'échouer (ou que
     # DRY_RUN l'avait juste simulé), sans que rien n'ait réellement bougé.
     outcome = None
-    if is_new_stage and target_pct in SL_TARGET:
-        sl_price = _sl_price(entry, levels, SL_TARGET[target_pct])
+    if is_new_stage:
+        sl_price = _sl_price(entry, levels, new_protection)
         outcome = _move_sl(m, ticket, pos.symbol, tp, sl_price)
         if outcome == "moved":
             _update_current_sl(db, ticket, sl_price)
 
-    message = _build_message(
-        close, pos.sl, entry, levels, is_buy, target_pct if is_new_stage else None, outcome
-    )
-    _log_report(db, ticket, message, int(time.time()))
-    notify(f"mymt5 — suivi position {ticket}", message)
-    print(f"[TRAILING] ticket {ticket} : {message}")
-
-    if not is_new_stage:
-        return
-
-    # Un échec réel (ordre rejeté) ne doit PAS marquer le palier comme
-    # traité : sans ce garde-fou, le système abandonnerait silencieusement
+    # Un échec réel (ordre rejeté) ne doit PAS faire avancer la protection
+    # connue : sans ce garde-fou, le système abandonnerait silencieusement
     # et ne retenterait plus jamais ce palier, alors que c'est justement
     # celui qui protège la position. Une simulation DRY_RUN, elle, doit
     # progresser normalement — c'est le comportement attendu de ce mode.
-    if outcome == "failed":
-        return
-    _update_applied(db, ticket, target_pct)
+    current_protection = new_protection if (is_new_stage and outcome != "failed") else previous_protection
+    target_protection = new_protection if is_new_stage else None
+
+    trigger_reason = _trigger_reason(close_pct, wick_pct, is_new_stage, new_protection)
+    action_status = outcome if is_new_stage else "no_change"
+    stage95_now = close_pct is not None and close_pct >= 95
+
+    analysis = {
+        "wick_pct": wick_pct,
+        "close_pct": close_pct,
+        "rejection_pct": rejection_pct,
+        "previous_protection": previous_protection,
+        "target_protection": target_protection,
+        "current_protection": current_protection,
+        "trigger_reason": trigger_reason,
+        "action_status": action_status,
+        "last_analysis_at": int(time.time()),
+        "next_candle_close_at": next_candle_close_at,
+        "stage95_alerted": stage95_already_alerted or stage95_now,
+    }
+    db.collection("trailing_levels").document(str(ticket)).update(analysis)
+
+    message = _build_message(close, pos.sl, entry, levels, is_buy, new_protection, is_new_stage, outcome)
+    _log_report(db, ticket, message, int(time.time()), analysis=analysis)
+    notify(
+        f"mymt5 — suivi position {ticket}",
+        _push_message(pos.symbol, direction, timeframe, previous_protection, current_protection, outcome),
+    )
+    # Alerte distincte, UNE SEULE fois (jamais répétée bougie après bougie) —
+    # dès que la clôture atteint 95%, quelle que soit la protection déjà en
+    # place (elle peut l'avoir été bien avant, via un rejet à mèche élevée).
+    if stage95_now and not stage95_already_alerted:
+        notify(f"mymt5 — palier 95% ({ticket})", _stage95_alert_message(pos.symbol, timeframe))
+    print(f"[TRAILING] ticket {ticket} : {message}")
 
 
 def check_trailing_stop(db):
@@ -475,6 +685,7 @@ def check_trailing_stop(db):
             continue  # déjà traité pour cette bougie
 
         _last_processed_candle_time[timeframe] = current_time
+        next_candle_close_at = current_time + TIMEFRAME_SECONDS[timeframe]
 
         # Une bougie par symbole DISTINCT réellement en position à ce
         # timeframe (pas une par position) — EURJPY/GBPJPY ont chacune leur
@@ -482,16 +693,13 @@ def check_trailing_stop(db):
         # sur positions_get() : le ticket (clé Firestore) fait le tri, pas
         # le symbole — une position suivie sur n'importe quel symbole est
         # détectée.
-        closes_by_symbol = {}
+        candles_by_symbol = {}
         for pos in m.positions_get() or ():
             if _resolve_timeframe(db, pos.ticket, pos.comment) != timeframe:
                 continue
-            if pos.symbol not in closes_by_symbol:
-                candle = _last_closed_candle(m, timeframe, pos.symbol)
-                if candle is None:
-                    continue
-                closes_by_symbol[pos.symbol] = float(candle["close"])
-            close = closes_by_symbol.get(pos.symbol)
-            if close is None:
+            if pos.symbol not in candles_by_symbol:
+                candles_by_symbol[pos.symbol] = _last_closed_candle(m, timeframe, pos.symbol)
+            candle = candles_by_symbol.get(pos.symbol)
+            if candle is None:
                 continue
-            _process_position(db, m, pos, close)
+            _process_position(db, m, pos, candle, timeframe, next_candle_close_at)
