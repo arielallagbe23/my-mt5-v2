@@ -154,6 +154,21 @@ router.get('/trailing', requireAuth, async (req, res) => {
   res.json({ positions: snapshot.docs.map((d) => ({ ticket: d.id, ...d.data() })) })
 })
 
+// Instantané d'ouverture + agrégats d'observation (MFE/MAE, nombre de
+// bougies, RRP/risque initiaux...) d'UNE position — le doc PARENT de
+// trailing_levels/{ticket} (pas la sous-collection history). Capturé une
+// seule fois à l'ouverture par order_fills.py (Journal statistique,
+// "Évolution du journal de trading"), jamais réécrit ensuite. Absent (404)
+// pour un trade antérieur à ce chantier — le frontend doit traiter ça comme
+// "donnée indisponible", jamais comme une erreur bloquante.
+router.get('/:ticket/trailing-snapshot', requireAuth, async (req, res) => {
+  const doc = await db.collection('trailing_levels').doc(req.params.ticket).get()
+  if (!doc.exists) {
+    return res.status(404).json({ error: 'Aucun instantané pour ce ticket' })
+  }
+  res.json({ ticket: doc.id, ...doc.data() })
+})
+
 // Historique de suivi (trailing stop + rapport) d'une position, écrit par
 // trailing_stop.py à chaque nouvelle bougie H1/H4 (mt5-vps/trailing_levels/
 // {ticket}/history) — les 20 derniers messages, du plus ancien au plus

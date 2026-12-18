@@ -79,6 +79,14 @@ STAGE_PCTS = [25, 50, 75, 95]
 # voir _target_protection_from_matrix.
 SL_TARGET = {50: 0, 75: 25, 95: 50}
 
+# Identifiant de la génération du moteur de décision (_target_protection_from_
+# matrix) — snapshotté UNE SEULE FOIS à l'ouverture de chaque position (voir
+# order_fills.py) pour pouvoir comparer les performances entre deux versions
+# du moteur dans le Journal statistique. À changer manuellement le jour où
+# _target_protection_from_matrix change de logique (pas ses seuils internes
+# au jour le jour — seulement un vrai changement de génération).
+TRAILING_ENGINE_VERSION = "matrix_v1_wick_close"
+
 
 def _compute_levels(entry, tp):
     """Prix aux paliers 25/50/75/95% du chemin PE (0%) -> TP (100%),
@@ -268,30 +276,54 @@ def _trigger_reason(close_pct, wick_pct, is_new_stage, new_protection):
     return f"mèche {wick_pct:.0f}% / clôture {close_pct:.0f}% — seuil non atteint"
 
 
-def _post_execution_wick(m, symbol, is_buy, since_ts, until_ts):
-    """Mèche réelle (prix le plus favorable atteint pour cette position)
-    entre `since_ts` (ouverture de la position, jamais avant) et `until_ts`
-    (clôture de la bougie) — nécessaire uniquement pour la toute première
-    bougie suivie, qui peut avoir commencé AVANT l'exécution de la position
-    (ex : bougie H4 7h-11h, position ouverte à 9h : toute mèche entre 7h et
-    9h doit être ignorée, mais une mèche à 10h — APRÈS l'exécution — doit
-    compter normalement). Granularité maximale (ticks) quand MT5 les
-    fournit encore pour cette période, repli sur les bougies M1 sinon —
-    toujours bien plus précis qu'une bougie H1/H4 entière. Retourne None si
-    ni les ticks ni les M1 ne renvoient rien (historique broker trop court) :
-    l'appelant retombe alors sur la bougie H1/H4 complète, un pis-aller rare
-    plutôt qu'un crash."""
+# Codes structurés (statistiques) qui rejouent EXACTEMENT les mêmes bornes
+# que _target_protection_from_matrix (48/73/93 — aucune condition nouvelle
+# ni modifiée ici). Complète _trigger_reason (texte libre), ne le remplace
+# pas. "MANUAL_MODIFICATION" n'est jamais retourné par cette fonction — posé
+# séparément par _check_sl_drift, seul autre endroit qui peut faire bouger
+# la protection connue en dehors de ce calcul.
+def _trigger_code(close_pct, wick_pct, is_new_stage, new_protection):
+    if not is_new_stage:
+        return "NO_ACTION"
+    if close_pct is None or wick_pct is None or close_pct < 0:
+        return "NO_ACTION"
+    if close_pct < 25:
+        return "WICK_48_BE"
+    if close_pct < 50:
+        return "WICK_73_BE"
+    if close_pct < 75:
+        return "WICK_93_SL25" if wick_pct >= 93 else "CLOSE_50_BE"
+    if close_pct < 95:
+        return "WICK_93_SL50" if wick_pct >= 93 else "CLOSE_75_SL25"
+    return "CLOSE_95_SL50"
+
+
+def _post_execution_extremes(m, symbol, since_ts, until_ts):
+    """Prix extrêmes (max puis min) réellement atteints entre `since_ts`
+    (ouverture de la position, jamais avant) et `until_ts` (clôture de la
+    bougie) — nécessaire uniquement pour la toute première bougie suivie,
+    qui peut avoir commencé AVANT l'exécution de la position (ex : bougie
+    H4 7h-11h, position ouverte à 9h : tout mouvement entre 7h et 9h doit
+    être ignoré, mais un mouvement à 10h — APRÈS l'exécution — doit compter
+    normalement). Granularité maximale (ticks) quand MT5 les fournit encore
+    pour cette période, repli sur les bougies M1 sinon — toujours bien plus
+    précis qu'une bougie H1/H4 entière. Un seul appel MT5 (pas deux) pour
+    servir à la fois la mèche favorable (_post_execution_wick) ET
+    l'excursion défavorable (MAE) de cette même bougie. Retourne (None,
+    None) si ni les ticks ni les M1 ne renvoient rien (historique broker
+    trop court) : l'appelant retombe alors sur la bougie H1/H4 complète, un
+    pis-aller rare plutôt qu'un crash."""
     ticks = m.copy_ticks_range(symbol, since_ts, until_ts, m.COPY_TICKS_ALL)
     if ticks is not None and len(ticks):
         prices = [float(t["bid"]) for t in ticks if t["bid"]]
         if prices:
-            return max(prices) if is_buy else min(prices)
+            return max(prices), min(prices)
 
     bars = m.copy_rates_range(symbol, m.TIMEFRAME_M1, since_ts, until_ts)
     if bars is not None and len(bars):
-        return max(float(b["high"]) for b in bars) if is_buy else min(float(b["low"]) for b in bars)
+        return max(float(b["high"]) for b in bars), min(float(b["low"]) for b in bars)
 
-    return None
+    return None, None
 
 
 def _protection_from_applied(applied):
@@ -514,7 +546,7 @@ def _check_sl_drift(db, m, tracked_docs):
             continue
 
         message = f"SL modifié manuellement : {expected_sl:.3f} → {pos.sl:.3f}"
-        _log_report(db, ticket, message, int(time.time()))
+        _log_report(db, ticket, message, int(time.time()), analysis={"trigger_code": "MANUAL_MODIFICATION"})
         notify(f"mymt5 — SL modifié à la main (ticket {ticket})", message)
         print(f"[TRAILING] ticket {ticket} : {message}")
         doc.reference.update({"current_sl": pos.sl})
@@ -586,18 +618,40 @@ def _process_position(db, m, pos, candle, timeframe, next_candle_close_at):
     candle_close = candle_open + TIMEFRAME_SECONDS[timeframe]
     if is_first_candle:
         since_ts = max(int(pos.time), candle_open)
-        wick_extreme = _post_execution_wick(m, pos.symbol, is_buy, since_ts, candle_close)
+        high_extreme, low_extreme = _post_execution_extremes(m, pos.symbol, since_ts, candle_close)
+        favorable_extreme = high_extreme if is_buy else low_extreme
+        adverse_extreme = low_extreme if is_buy else high_extreme
         # Ni ticks ni M1 disponibles pour confirmer ce qui s'est passé APRÈS
         # l'exécution (historique broker trop court) -> repli prudent, comme
-        # avant ce correctif : on ignore la mèche entière (equivaut à ne
-        # compter QUE la clôture) plutôt que de risquer de compter un
+        # avant ce correctif : on ignore la mèche/l'excursion entière (equivaut
+        # à ne compter QUE la clôture) plutôt que de risquer de compter un
         # mouvement antérieur à l'exécution qu'on ne peut pas vérifier.
-        wick_pct = _price_to_pct(wick_extreme, entry, tp) if wick_extreme is not None else close_pct
+        wick_pct = _price_to_pct(favorable_extreme, entry, tp) if favorable_extreme is not None else close_pct
+        candle_mae_pct = _price_to_pct(adverse_extreme, entry, tp) if adverse_extreme is not None else close_pct
     else:
         wick_extreme = float(candle["high"]) if is_buy else float(candle["low"])
+        adverse_extreme = float(candle["low"]) if is_buy else float(candle["high"])
         wick_pct = _price_to_pct(wick_extreme, entry, tp)
+        candle_mae_pct = _price_to_pct(adverse_extreme, entry, tp)
 
     rejection_pct = (wick_pct - close_pct) if (wick_pct is not None and close_pct is not None) else None
+
+    # MFE/MAE (excursions favorable/défavorable MAXIMALES sur toute la durée
+    # suivie, pas juste cette bougie) — données d'observation pures pour le
+    # Journal statistique, ne participent à AUCUNE décision de déplacement du
+    # SL (seule _target_protection_from_matrix décide, inchangée). Cumulées
+    # sur le doc parent, mises à jour sur l'écriture déjà existante ci-dessous
+    # (zéro écriture Firestore supplémentaire).
+    mfe_pct = tracked.get("mfe_pct") if tracked else None
+    if wick_pct is not None:
+        mfe_pct = wick_pct if mfe_pct is None else max(mfe_pct, wick_pct)
+    mae_pct = tracked.get("mae_pct") if tracked else None
+    if candle_mae_pct is not None:
+        mae_pct = candle_mae_pct if mae_pct is None else min(mae_pct, candle_mae_pct)
+
+    # Numéro de bougie depuis l'ouverture (1 = la toute première analysée) —
+    # stocké pour éviter de recompter l'historique à chaque lecture.
+    candle_index = (tracked.get("candle_count", 0) if tracked else 0) + 1
 
     candidate = _target_protection_from_matrix(close_pct, wick_pct)
     new_protection = _max_protection(previous_protection, candidate)
@@ -625,6 +679,7 @@ def _process_position(db, m, pos, candle, timeframe, next_candle_close_at):
     target_protection = new_protection if is_new_stage else None
 
     trigger_reason = _trigger_reason(close_pct, wick_pct, is_new_stage, new_protection)
+    trigger_code = _trigger_code(close_pct, wick_pct, is_new_stage, new_protection)
     action_status = outcome if is_new_stage else "no_change"
     stage95_now = close_pct is not None and close_pct >= 95
 
@@ -632,10 +687,19 @@ def _process_position(db, m, pos, candle, timeframe, next_candle_close_at):
         "wick_pct": wick_pct,
         "close_pct": close_pct,
         "rejection_pct": rejection_pct,
+        "mfe_pct": mfe_pct,
+        "mae_pct": mae_pct,
+        "candle_count": candle_index,
+        "candle_time": candle_open,
+        "candle_open": float(candle["open"]),
+        "candle_high": float(candle["high"]),
+        "candle_low": float(candle["low"]),
+        "candle_close": close,
         "previous_protection": previous_protection,
         "target_protection": target_protection,
         "current_protection": current_protection,
         "trigger_reason": trigger_reason,
+        "trigger_code": trigger_code,
         "action_status": action_status,
         "last_analysis_at": int(time.time()),
         "next_candle_close_at": next_candle_close_at,

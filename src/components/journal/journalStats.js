@@ -115,6 +115,56 @@ export function computeBreakdown(trades, accountSize) {
   return { tp, sl, be, total: trades.length }
 }
 
+// Phase 2 (Journal statistique) — motif TECHNIQUE de sortie (reason MT5,
+// fiable) distinct du résultat financier net : un SL technique peut avoir
+// fini en bénéfice (trailing stop déjà au-delà de l'entrée) ou pile à
+// l'équilibre après frais — jamais confondu avec un "vrai" TP/SL. Ne
+// dépend d'AUCUN instantané d'ouverture : fonctionne pour tous les trades,
+// anciens compris.
+export function classifyOutcome(trade, accountSize) {
+  const reason = trade.reason
+  const pct = accountSize ? (trade.net / accountSize) * 100 : null
+  const isBe = pct !== null && Math.abs(pct) <= BE_BAND_PCT
+
+  if (reason === 'TP') return { code: 'TP', label: 'TP' }
+  if (reason === 'SL' || reason === 'STOP_OUT') {
+    if (isBe) return { code: 'BE', label: 'Break-even (frais compris)' }
+    if (trade.net > 0) return { code: 'SL_TO_PROFIT', label: 'SL → bénéfice (protégé par le trailing stop)' }
+    return { code: 'SL', label: 'SL initial' }
+  }
+  if (reason === 'CLIENT' || reason === 'MOBILE' || reason === 'WEB') {
+    return { code: 'MANUAL', label: 'Clôture manuelle' }
+  }
+  if (reason === 'EXPERT') return { code: 'EXPERT', label: 'Clôture automatique (bot/EA)' }
+  return { code: 'OTHER', label: reason || 'Motif inconnu' }
+}
+
+// R RÉEL = résultat net / risque monétaire RÉELLEMENT engagé à l'ouverture
+// (snapshot Phase 1, trailing_levels/{ticket}.initial_risk_amount) — jamais
+// une moyenne rétroactive des pertes du tableau affiché (l'ancien riskUnit,
+// qui change selon les filtres/la pagination). Retourne null quand ce trade
+// n'a pas d'instantané (trade antérieur à ce chantier, ou ordre manuel sans
+// tâche) — l'appelant doit alors retomber sur l'estimation existante et
+// l'étiqueter clairement comme telle, jamais comme un R réel.
+export function computeRealR(trade, snapshot) {
+  const riskAmount = snapshot?.initial_risk_amount
+  if (typeof riskAmount !== 'number' || !riskAmount) return null
+  return trade.net / riskAmount
+}
+
+// Performance % RÉELLE = net / capital de référence AU MOMENT DE
+// L'OUVERTURE (account_size_at_open du snapshot), pas le capital actuel —
+// deux trades identiques ouverts à des moments où le capital différait
+// doivent garder chacun leur propre référence, sans quoi une performance
+// passée change rétroactivement quand le capital de référence est mis à
+// jour. Retourne null si l'instantané est absent (repli sur le capital
+// actuel, comme avant ce chantier).
+export function computeRealPerformancePct(trade, snapshot) {
+  const accountSizeAtOpen = snapshot?.account_size_at_open
+  if (typeof accountSizeAtOpen !== 'number' || !accountSizeAtOpen) return null
+  return (trade.net / accountSizeAtOpen) * 100
+}
+
 export function computeMonthly(trades) {
   const byMonth = new Map()
   for (const t of trades) {
@@ -170,11 +220,24 @@ function shareOrDownload(content, mimeType, filename) {
   URL.revokeObjectURL(url)
 }
 
-export function exportCsv(trades) {
-  const header = 'Date,Symbole,Type,Volume,PrixOuverture,PrixCloture,Profit,Swap,Commission,Net,Raison\n'
+// `snapshots` (optionnel) : map ticket (string) -> doc trailing_levels, pour
+// enrichir l'export avec les données Phase 1/2 (RRP initial, risque initial,
+// R réel, performance réelle, classification) quand disponibles — jamais
+// inventées pour un trade qui n'a pas d'instantané (colonnes vides, pas
+// estimées, dans l'export : contrairement à l'affichage, un export sert de
+// référence figée, donc aucune valeur "estimée" n'y est mélangée avec les
+// valeurs réelles sans distinction explicite).
+export function exportCsv(trades, snapshots = {}, accountSize = null) {
+  const header =
+    'Date,Symbole,Type,Volume,PrixOuverture,PrixCloture,Profit,Swap,Commission,Net,Raison,' +
+    'Classification,RRPInitial,RisqueInitial($),RisqueInitial(%),R_reel,Performance_reelle(%)\n'
   const rows = trades
-    .map((t) =>
-      [
+    .map((t) => {
+      const snapshot = snapshots[String(t.positionId)]
+      const classification = classifyOutcome(t, accountSize)
+      const rReal = computeRealR(t, snapshot)
+      const perfReal = computeRealPerformancePct(t, snapshot)
+      return [
         new Date(t.closeTime * 1000).toLocaleString('fr-FR'),
         t.symbol,
         t.type,
@@ -186,17 +249,27 @@ export function exportCsv(trades) {
         t.commission.toFixed(2),
         t.net.toFixed(2),
         t.reason,
-      ].join(','),
-    )
+        classification.label,
+        snapshot?.initial_rrp?.toFixed(2) ?? '',
+        snapshot?.initial_risk_amount?.toFixed(2) ?? '',
+        snapshot?.initial_risk_pct?.toFixed(2) ?? '',
+        rReal !== null ? rReal.toFixed(2) : '',
+        perfReal !== null ? perfReal.toFixed(2) : '',
+      ].join(',')
+    })
     .join('\n')
   shareOrDownload(header + rows, 'text/csv', 'journal.csv')
 }
 
-export function exportHtml(trades) {
+export function exportHtml(trades, snapshots = {}, accountSize = null) {
   const netTotal = trades.reduce((sum, t) => sum + t.net, 0)
   const rows = trades
     .map((t) => {
       const netClass = t.net >= 0 ? 'pos' : 'neg'
+      const snapshot = snapshots[String(t.positionId)]
+      const classification = classifyOutcome(t, accountSize)
+      const rReal = computeRealR(t, snapshot)
+      const perfReal = computeRealPerformancePct(t, snapshot)
       return `<tr>
         <td>${new Date(t.closeTime * 1000).toLocaleString('fr-FR')}</td>
         <td>${t.symbol}</td>
@@ -209,6 +282,10 @@ export function exportHtml(trades) {
         <td>${t.commission.toFixed(2)}</td>
         <td class="${netClass}">${money(t.net)}</td>
         <td>${t.reason}</td>
+        <td>${classification.label}</td>
+        <td>${snapshot?.initial_rrp?.toFixed(2) ?? '—'}</td>
+        <td>${rReal !== null ? formatR(rReal) : '—'}</td>
+        <td>${perfReal !== null ? formatSignedPct(perfReal) : '—'}</td>
       </tr>`
     })
     .join('')
@@ -237,6 +314,7 @@ export function exportHtml(trades) {
       <tr>
         <th>Date</th><th>Symbole</th><th>Type</th><th>Volume</th><th>Prix ouv.</th><th>Prix clôt.</th>
         <th>Profit</th><th>Swap</th><th>Commission</th><th>Net</th><th>Raison</th>
+        <th>Classification</th><th>RRP initial</th><th>R réel</th><th>Performance réelle</th>
       </tr>
     </thead>
     <tbody>${rows}</tbody>

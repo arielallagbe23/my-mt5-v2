@@ -37,6 +37,7 @@ export function JournalPage() {
   const [accountSize, setAccountSize] = useState(null)
   const [importing, setImporting] = useState(false)
   const [importResult, setImportResult] = useState('')
+  const [exporting, setExporting] = useState(false)
 
   function load() {
     setError('')
@@ -94,6 +95,44 @@ export function JournalPage() {
       setError(err.message || "Échec de l'import")
     } finally {
       setImporting(false)
+    }
+  }
+
+  // Instantanés Phase 1 (trailing_levels) pour enrichir un export — une seule
+  // fois, au clic, jamais en continu : un fetch borné et déclenché par
+  // l'utilisateur, pas un nouveau polling. Absent pour un trade (ancien, ou
+  // ordre manuel sans tâche) -> simplement pas de clé dans la map, colonnes
+  // vides dans l'export (jamais une estimation déguisée en donnée réelle).
+  async function fetchSnapshots(forTrades) {
+    const entries = await Promise.all(
+      forTrades.map(async (t) => [String(t.positionId), await api.trailingSnapshot(t.positionId)]),
+    )
+    const map = {}
+    for (const [ticket, snapshot] of entries) {
+      if (snapshot) map[ticket] = snapshot
+    }
+    return map
+  }
+
+  async function handleExportCsv() {
+    if (!trades || trades.length === 0) return
+    setExporting(true)
+    try {
+      const snapshots = await fetchSnapshots(trades)
+      exportCsv(trades, snapshots, accountSize)
+    } finally {
+      setExporting(false)
+    }
+  }
+
+  async function handleExportHtml() {
+    if (!trades || trades.length === 0) return
+    setExporting(true)
+    try {
+      const snapshots = await fetchSnapshots(trades)
+      exportHtml(trades, snapshots, accountSize)
+    } finally {
+      setExporting(false)
     }
   }
 
@@ -157,9 +196,9 @@ export function JournalPage() {
     <div className={`${PAGE} lg:mx-0 lg:max-w-none -mt-3`}>
       <JournalHeader
         tradesCount={trades?.length ?? null}
-        onExportCsv={() => trades && exportCsv(trades)}
-        onExportHtml={() => trades && exportHtml(trades)}
-        exportDisabled={!trades || trades.length === 0}
+        onExportCsv={handleExportCsv}
+        onExportHtml={handleExportHtml}
+        exportDisabled={!trades || trades.length === 0 || exporting}
         onSync={handleSync}
         syncing={syncing}
         onImportFile={handleImportFile}
@@ -242,6 +281,8 @@ export function JournalPage() {
               totalPages={totalPages}
               onPrevPage={() => setPage((p) => Math.max(1, p - 1))}
               onNextPage={() => setPage((p) => Math.min(totalPages, p + 1))}
+              accountSize={accountSize}
+              riskUnit={kpis.riskUnit}
             />
           </div>
 
