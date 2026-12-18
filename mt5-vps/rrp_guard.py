@@ -39,7 +39,7 @@ from notify import notify
 # de seuil à lui prêter, donc guard_rrp() le bloque (voir plus bas), au lieu
 # d'appliquer silencieusement un range qui ne lui a jamais été validé.
 SYMBOL_RRP_RANGES = {
-    "USDJPY": (0.80, 1.83),
+    "USDJPY": (0.80, 2.52),
     "EURJPY": (0.80, 1.83),
     "GBPJPY": (0.80, 1.71),
 }
